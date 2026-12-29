@@ -56,12 +56,14 @@ IAMDeafAudioProcessor::IAMDeafAudioProcessor()
                      juce::NormalisableRange<float> (-24.0f, 24.0f, 0.1f), 0.0f),
                  std::make_unique<juce::AudioParameterFloat> (
                      juce::ParameterID { tailCutID, 1 }, "Tail Cut",
-                     juce::NormalisableRange<float> (0.0f, 2000.0f, 1.0f), 0.0f),
+                     // Skewed for fine resolution at the low end: one-shot
+                     // bodies/gaps live in the 50-300 ms zone.
+                     juce::NormalisableRange<float> (0.0f, 500.0f, 1.0f, 0.3f), 0.0f),
                  std::make_unique<juce::AudioParameterBool> (
                      juce::ParameterID { bypassID, 1 }, "Bypass", false),
                   std::make_unique<juce::AudioParameterFloat> (
                       juce::ParameterID { frontCutID, 1 }, "Front Cut",
-                      juce::NormalisableRange<float> (0.0f, 2000.0f, 1.0f), 0.0f),
+                      juce::NormalisableRange<float> (0.0f, 500.0f, 1.0f, 0.3f), 0.0f),
                  // ---- Scope view state ----
                  std::make_unique<juce::AudioParameterFloat> (
                      juce::ParameterID { viewID, 1 }, "Scope View",

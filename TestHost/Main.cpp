@@ -95,8 +95,8 @@ namespace
     const juce::NormalisableRange<float> lpfRange       (1000.0f, 16000.0f, 1.0f, 0.4f);
     const juce::NormalisableRange<float> mixRange       (0.0f, 100.0f, 0.1f);
     const juce::NormalisableRange<float> outputRange    (-24.0f, 24.0f, 0.1f);
-    const juce::NormalisableRange<float> tailCutRange   (0.0f, 2000.0f, 1.0f);
-    const juce::NormalisableRange<float> frontCutRange  (0.0f, 2000.0f, 1.0f);
+    const juce::NormalisableRange<float> tailCutRange   (0.0f, 500.0f, 1.0f, 0.3f);
+    const juce::NormalisableRange<float> frontCutRange  (0.0f, 500.0f, 1.0f, 0.3f);
 
     // The processor overrides getBypassParameter(), so the VST3 wrapper does
     // NOT add its own 'byps' bool - the plugin's "Bypass" (hashed id) is the
@@ -675,7 +675,8 @@ namespace
         // burstBlocks = loud sidechain blocks (numBlocks = fully sustained).
         // Returns the last block's RMS (comfortably past burst end + budget).
         auto runCase = [&] (float tailCutMs, float frontCutMs,
-                            int burstBlocks) -> double
+                            int burstBlocks, int gapBlocks = 0,
+                            int quietBlocks = 0) -> double
         {
             inst.releaseResources();
             inst.prepareToPlay (testSampleRate, blockSize);
@@ -702,7 +703,11 @@ namespace
                 buf.clear();
                 fillSine (buf, { 0, 1 }, 0.0316f, 440.0);   // quiet main
                 if (b < burstBlocks)
-                    fillSine (buf, { 2, 3 }, 0.5f, 440.0);  // trigger burst
+                    fillSine (buf, { 2, 3 }, 0.5f, 440.0);   // trigger burst
+                else if (b < burstBlocks + gapBlocks + quietBlocks)
+                    fillSine (buf, { 2, 3 },
+                              b < burstBlocks + gapBlocks ? 0.0f : 0.03f,
+                              440.0);   // silent gap, then quiet onset
 
                 inst.processBlock (buf, midi);
 
@@ -748,6 +753,71 @@ namespace
                "silent tail capped within the budget after trigger end");
         check (inRms - bsNone > 7.0,
                "slow release keeps the duck alive after the trigger ended");
+
+        // ---- Case 3: safety release at the next onset ----
+        // Loud hit, silent gap, then a QUIET (below-threshold) onset: the
+        // old duck must be cut at the quiet onset instead of bleeding into
+        // it. (The safety keys on the silence -> onset transition.)
+        const double safeOn  = runCase (200.0f, 0.0f, 2, 1, 3);
+        const double safeOff = runCase (0.0f,   0.0f, 2, 1, 3);
+
+        std::printf ("  onset safety, Tail Cut on : %6.2f dBFS\n", safeOn);
+        std::printf ("  onset safety, Tail Cut off: %6.2f dBFS\n", safeOff);
+
+        check (std::abs (inRms - safeOn) < 0.5,
+               "safety release cuts the duck at the next onset (no bleed)");
+        check (inRms - safeOff > 7.0,
+               "without Tail Cut the old duck bleeds into the next onset");
+
+        // ---- Cut flags (paused-preview shading) ----
+        auto runFlags = [&] (float tailCutMs, float frontCutMs) -> uint8_t
+        {
+            DuckingEngine eng;
+            eng.reset();
+            eng.sampleRate  = testSampleRate;
+            eng.thresholdDb = -24.0f;
+            eng.ratio       = 200.0f;
+            eng.useRms      = true;
+            eng.attackMs    = 3.0f;
+            eng.releaseMs   = 1000.0f;
+            eng.mix         = 1.0f;
+            eng.scAvailable = true;
+            eng.tailCutMs   = tailCutMs;
+            eng.frontCutMs  = frontCutMs;
+
+            uint8_t orFlags = 0;
+
+            for (int b = 0; b < numBlocks; ++b)
+            {
+                juce::AudioBuffer<float> buf (4, blockSize);
+                buf.clear();
+                fillSine (buf, { 0, 1 }, 0.0316f, 440.0);
+                if (b < 2)
+                    fillSine (buf, { 2, 3 }, 0.5f, 440.0);
+
+                std::vector<float> oL ((size_t) blockSize), oR ((size_t) blockSize);
+                std::vector<uint8_t> fl ((size_t) blockSize);
+
+                eng.processSpan (buf.getReadPointer (0), buf.getReadPointer (1),
+                                 buf.getReadPointer (2), buf.getReadPointer (3),
+                                 blockSize, oL.data (), oR.data (),
+                                 nullptr, nullptr, nullptr, fl.data ());
+
+                for (uint8_t f : fl)
+                    orFlags |= f;
+            }
+            return orFlags;
+        };
+
+        const uint8_t frontFlags = runFlags (0.0f,   100.0f);
+        const uint8_t tailFlags  = runFlags (100.0f, 0.0f);
+
+        std::printf ("  flags: front %02x  tail %02x\n", frontFlags, tailFlags);
+
+        check ((frontFlags & 0x01) != 0,
+               "front cut flag reaches the preview shading");
+        check ((tailFlags  & 0x02) != 0,
+               "tail cut flag reaches the preview shading");
     }
 
     //==============================================================================

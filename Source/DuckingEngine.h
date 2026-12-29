@@ -56,6 +56,12 @@ struct DuckingEngine
     bool    rawWasActive      = true; // previous raw-active state (hit detection)
     uint64_t forceStartCount  = 0;    // monotonic: UI flash diagnostic, survives reset()
 
+    // Cut causes: 0 none, 1 front cut, 2 silent-tail cap, 3 safety release
+    // (next onset arrived while the previous duck was still engaged).
+    uint8_t forceSource = 0;
+    uint8_t latchedBy   = 0;
+    bool    forceSafety = false;   // mid safety-release glide (5 ms)
+
     void reset()
     {
         hpfZ[0] = hpfZ[1] = lpfZ[0] = lpfZ[1] = 0.0f;
@@ -70,6 +76,9 @@ struct DuckingEngine
         forcedGainDb = 0.0f;
         trigRawLevel = 0.0f;
         rawWasActive = true;
+        forceSource = 0;
+        latchedBy = 0;
+        forceSafety = false;
     }
 
     //--------------------------------------------------------------------------
@@ -88,12 +97,15 @@ struct DuckingEngine
     // to outL/outR. Optionally writes:
     //   trigL/trigR   - the (filtered) trigger signal actually used for detection
     //   gainDbOut     - per-sample ducking gain in dB (<= 0)
+    //   cutFlagsOut   - per-sample cut flags (paused-preview shading):
+    //     0x01 front cut acting (force or latch), 0x02 tail/safety acting,
+    //     0x04 front budget counting, 0x08 tail budget counting
     void processSpan (const float* dryL, const float* dryR,
                       const float* scL, const float* scR,
                       int numSamples,
                       float* outL, float* outR,
                       float* trigL = nullptr, float* trigR = nullptr,
-                      float* gainDbOut = nullptr)
+                      float* gainDbOut = nullptr, uint8_t* cutFlagsOut = nullptr)
     {
         lastGainDb = 0.0f;
 
@@ -107,6 +119,7 @@ struct DuckingEngine
                 if (trigL) trigL[i] = 0.0f;
                 if (trigR) trigR[i] = 0.0f;
                 if (gainDbOut) gainDbOut[i] = 0.0f;
+                if (cutFlagsOut) cutFlagsOut[i] = 0;
             }
             return;
         }
@@ -135,7 +148,9 @@ struct DuckingEngine
         const bool  triggerFiltered = ! internalTrigger && triggerL != nullptr;
 
         // Tail-cut force-release glide: ~8 ms to unity (click-free).
-        const float forceCoef = 1.0f - std::exp (-1.0f / (float) (0.008 * sampleRate));
+        // The safety release (next onset) uses a faster ~5 ms glide.
+        const float forceCoef    = 1.0f - std::exp (-1.0f / (float) (0.008 * sampleRate));
+        const float safetyCoef   = 1.0f - std::exp (-1.0f / (float) (0.005 * sampleRate));
         const int64_t tailCutSamples =
             (int64_t) (tailCutMs * 0.001 * sampleRate);
         const int64_t frontCutSamples =
@@ -156,6 +171,7 @@ struct DuckingEngine
                 if (trigL) trigL[i] = 0.0f;
                 if (trigR) trigR[i] = 0.0f;
                 if (gainDbOut) gainDbOut[i] = 0.0f;
+                if (cutFlagsOut) cutFlagsOut[i] = 0;
                 lastGainDb = 0.0f;
                 continue;
             }
@@ -233,20 +249,43 @@ struct DuckingEngine
                 {
                     engagementStartSample = -1;   // engagement over: re-arm
                     tailCutLatched = false;
+                    latchedBy   = 0;
+                    forceSource = 0;
+                    forceSafety = false;
                 }
 
                 const bool rawActive = trigRawLevel >= 0.01f;
                 if (rawActive)
                 {
-                    // Only a silence -> active transition is a NEW HIT and
-                    // cancels an in-flight force. Cancelling on every active
-                    // sample would stall the glide on sustained material
-                    // (the max-hold cap could never complete).
+                    // Only a silence -> active transition is a NEW HIT.
+                    // Cancelling on every active sample would stall the glide
+                    // on sustained material (the max-hold cap could never
+                    // complete).
                     if (!rawWasActive)
                     {
                         releaseStartSample = -1;
-                        forceActive = false;
-                        forcedGainDb = 0.0f;
+
+                        // Tail Cut part (b) - SAFETY RELEASE: a new onset
+                        // arrives while the previous duck is still engaged
+                        // (e.g. the next beat's sidechain stays below
+                        // threshold while the old duck still rings). Cut it
+                        // now with a fast click-free glide so nothing bleeds
+                        // into the next beat.
+                        if (tailCutMs > 0.0f && !forceActive && !tailCutLatched
+                            && std::abs (gainDb) > 0.01f)
+                        {
+                            forceActive  = true;
+                            forceSafety  = true;
+                            forceSource  = 3;
+                            forcedGainDb = gainDb;
+                            ++forceStartCount;
+                        }
+                        else
+                        {
+                            forceActive = false;
+                            forcedGainDb = 0.0f;
+                            forceSafety = false;
+                        }
                     }
                 }
                 else if (releaseStartSample < 0)
@@ -271,24 +310,50 @@ struct DuckingEngine
                     && std::abs (gainDb) > 0.01f)
                 {
                     forceActive  = true;
+                    forceSafety  = false;
+                    forceSource  = holdExpired ? 1 : 2;
                     forcedGainDb = gainDb;        // glide from the current gain
                     ++forceStartCount;            // UI flash diagnostic
                 }
 
                 if (forceActive)
                 {
-                    forcedGainDb += (0.0f - forcedGainDb) * forceCoef;
+                    forcedGainDb += (0.0f - forcedGainDb)
+                                   * (forceSafety ? safetyCoef : forceCoef);
                     if (std::abs (forcedGainDb) < 0.01f)
                     {
-                        forcedGainDb = 0.0f;
-                        forceActive  = false;
+                        forcedGainDb   = 0.0f;
+                        forceActive    = false;
+                        forceSafety    = false;
                         tailCutLatched = true;
+                        latchedBy      = forceSource;
                     }
                     gainDb = forcedGainDb;
                 }
                 else if (tailCutLatched)
                 {
                     gainDb = 0.0f;
+                }
+
+                // Per-sample cut flags for the paused-preview shading.
+                if (cutFlagsOut != nullptr)
+                {
+                    uint8_t f = 0;
+                    if (forceActive)
+                        f |= (forceSource == 1) ? 0x01 : 0x02;
+                    else if (tailCutLatched)
+                        f |= (latchedBy == 1) ? 0x01 : 0x02;
+
+                    if (!forceActive && frontCutMs > 0.0f
+                        && engagementStartSample >= 0
+                        && sampleCounter - engagementStartSample < frontCutSamples)
+                        f |= 0x04;
+                    if (!forceActive && tailCutMs > 0.0f
+                        && releaseStartSample >= 0
+                        && sampleCounter - releaseStartSample < tailCutSamples)
+                        f |= 0x08;
+
+                    cutFlagsOut[i] = f;
                 }
             }
 

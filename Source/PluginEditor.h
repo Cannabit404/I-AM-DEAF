@@ -173,8 +173,9 @@ private:
     // Offline preview re-render (paused only): the frozen dry main + sidechain
     // passed through DuckingEngine with the CURRENT settings.
     std::vector<float> previewOutL, previewOutR, previewTrigL, previewTrigR, previewGainDb;
+    std::vector<uint8_t> previewCutFlags;   // per-sample cut flags (shading)
     bool previewValid = false;
-    std::array<float, 14> previewParamCache{};
+    std::array<float, 15> previewParamCache{};
     double previewSrCache = 0.0;
     bool previewCacheValid = false;
 

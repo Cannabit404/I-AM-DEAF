@@ -1336,6 +1336,36 @@ void IAMDeafAudioProcessorEditor::drawScope (juce::Graphics& g, juce::Rectangle<
             g.drawHorizontalLine ((int) r.getCentreY(), r.getX(), r.getRight());
         }
 
+        // ---- Cut shading (paused preview): where Front / Tail Cut acts ----
+        // Orange = front cut (max hold from sample start), purple = tail cut
+        // (silent-tail cap / safety release). Acting spans are stronger than
+        // counting spans, so the cut window is visible at a glance.
+        if (paused && previewValid && !previewCutFlags.empty ())
+        {
+            const double spcC = nSamples / (double) W;
+
+            for (int c = 0; c < W; ++c)
+            {
+                const double p = pausedStart + ((double) c + 0.5) * spcC;
+                const int64_t i = (int64_t) std::floor (p);
+                if (i < frozenValidFrom || i >= frozenValidFrom + (int64_t) frozenLen)
+                    continue;
+
+                const uint8_t f = previewCutFlags[(size_t) (i - frozenValidFrom)];
+                if (f == 0)
+                    continue;
+
+                const bool  front  = (f & 0x05) != 0;      // acting | counting
+                const float alpha  = (f & 0x03) ? 0.16f : 0.07f;
+
+                g.setColour ((front ? juce::Colour (0xFFFB8C00)
+                                    : juce::Colour (0xFFAB47BC))
+                             .withAlpha (alpha));
+                g.fillRect ((float) (area.getX() + c), (float) r.getY (),
+                            1.0f, (float) r.getHeight ());
+            }
+        }
+
         // ---- Cancellation glow (summed traces) ----
         // Subtle blue band wherever L and R cancel each other out (e.g. kick
         // vs. sub/bass out of phase): the mono sum collapses while the
@@ -1923,7 +1953,7 @@ void IAMDeafAudioProcessorEditor::runPreview()
     const double sr = audioProcessor.getSampleRate();
 
     // Re-render only when a relevant setting changed.
-    std::array<float, 14> now{};
+    std::array<float, 15> now{};
     now[0]  = getParamValue (IAMDeafAudioProcessor::thresholdID);
     now[1]  = getParamValue (IAMDeafAudioProcessor::ratioID);
     now[2]  = getParamValue (IAMDeafAudioProcessor::attackID);
@@ -1938,6 +1968,7 @@ void IAMDeafAudioProcessorEditor::runPreview()
     now[11] = getParamValue (IAMDeafAudioProcessor::bypassID);
     now[12] = audioProcessor.isSidechainActive() ? 1.0f : 0.0f;
     now[13] = getParamValue (IAMDeafAudioProcessor::tailCutID);
+    now[14] = getParamValue (IAMDeafAudioProcessor::frontCutID);
 
     if (previewCacheValid && previewSrCache == sr
         && std::equal (now.begin(), now.end(), previewParamCache.begin()))
@@ -1948,6 +1979,7 @@ void IAMDeafAudioProcessorEditor::runPreview()
     previewTrigL.assign ((size_t) frozenLen, 0.0f);
     previewTrigR.assign ((size_t) frozenLen, 0.0f);
     previewGainDb.assign ((size_t) frozenLen, 0.0f);
+    previewCutFlags.assign ((size_t) frozenLen, 0);
 
     // Frozen planes are contiguous: dryL, dryR, outL, outR, scL, scR.
     const float* dryL = frozenBuf.data();
@@ -1975,11 +2007,12 @@ void IAMDeafAudioProcessorEditor::runPreview()
     eng.bypass          = now[11] >= 0.5f;
     eng.scAvailable     = now[12] >= 0.5f;
     eng.tailCutMs       = now[13];
+    eng.frontCutMs      = now[14];
 
     eng.processSpan (dryL, dryR, scL, scR, frozenLen,
                      previewOutL.data(), previewOutR.data(),
                      previewTrigL.data(), previewTrigR.data(),
-                     previewGainDb.data());
+                     previewGainDb.data(), previewCutFlags.data());
 
     previewParamCache = now;
     previewSrCache = sr;
