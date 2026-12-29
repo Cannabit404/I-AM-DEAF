@@ -10,6 +10,7 @@
       Test C  Bypass: bit-exact pass-through
       Test D  Output trim with no trigger source
       Test E  SC HPF/LPF filtering shapes the sidechain detector
+      Test F  offline DuckingEngine reproduces the real-time DSP exactly
 
     Run:  TestHost.exe [path\to\I Am Deaf.vst3]
 */
@@ -17,8 +18,12 @@
 #include <juce_core/juce_core.h>
 #include <juce_audio_processors_headless/juce_audio_processors_headless.h>
 
+#include "../Source/DuckingEngine.h"
+
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <vector>
 
 namespace
 {
@@ -488,6 +493,163 @@ namespace
     }
 
     //==============================================================================
+    // Test F: offline engine identity.
+    //
+    // The editor's paused "preview" re-renders the frozen audio through
+    // DuckingEngine. This check proves the engine reproduces the real-time
+    // DSP sample-exact for identical input and settings, so the preview can
+    // never drift away from what the plugin actually does.
+
+    void testEngineIdentity (juce::AudioPluginInstance& inst)
+    {
+        section ("Test F: offline engine matches real-time DSP");
+
+        constexpr int numBlocks = 4;
+        const int total = numBlocks * blockSize;
+
+        // Fresh engine state inside the plugin.
+        inst.releaseResources();
+        inst.prepareToPlay (testSampleRate, blockSize);
+
+        const double w = 2.0 * juce::MathConstants<double>::pi;
+
+        auto maxDiffOf = [&] (const std::vector<float>& a, const std::vector<float>& b)
+        {
+            double m = 0.0;
+            for (int i = 0; i < total; ++i)
+                m = std::max (m, (double) std::abs (a[(size_t) i] - b[(size_t) i]));
+            return m;
+        };
+
+        // ---- Variant 1: external sidechain, filter on ----
+        setParam (inst, "Trigger",   0.0f);
+        setParam (inst, "Threshold", -24.0f);
+        setParam (inst, "Ratio",     200.0f);
+        setParam (inst, "Detection", 1.0f);   // RMS
+        setParam (inst, "Filter On", 1.0f);
+        setParam (inst, "SC HPF",    120.0f);
+        setParam (inst, "SC LPF",    6000.0f);
+        setParam (inst, "Attack",    3.0f);
+        setParam (inst, "Release",   120.0f);
+        setParam (inst, "Mix",       100.0f);
+        setParam (inst, "Output",    -3.0f);
+        setParam (inst, "Bypass",    0.0f);
+
+        std::vector<float> mainL ((size_t) total), mainR ((size_t) total);
+        std::vector<float> scL ((size_t) total),   scR ((size_t) total);
+        std::vector<float> hostL ((size_t) total), hostR ((size_t) total);
+
+        for (int i = 0; i < total; ++i)
+        {
+            const double t = (double) i / testSampleRate;
+            mainL[(size_t) i] = 0.0316f * (float) std::sin (w * 440.0 * t);
+            mainR[(size_t) i] = 0.0316f * (float) std::sin (w * 440.0 * t);
+            scL[(size_t) i]   = 0.5f * (float) std::sin (w * 100.0 * t) * (float) std::cos (w * 7.0 * t);
+            scR[(size_t) i]   = 0.25f * (float) std::sin (w * 233.0 * t);
+        }
+
+        juce::MidiBuffer midi;
+        juce::AudioBuffer<float> buf (4, blockSize);
+
+        for (int b = 0; b < numBlocks; ++b)
+        {
+            const int off = b * blockSize;
+            for (int i = 0; i < blockSize; ++i)
+            {
+                buf.getWritePointer (0)[i] = mainL[(size_t) off + i];
+                buf.getWritePointer (1)[i] = mainR[(size_t) off + i];
+                buf.getWritePointer (2)[i] = scL[(size_t) off + i];
+                buf.getWritePointer (3)[i] = scR[(size_t) off + i];
+            }
+
+            inst.processBlock (buf, midi);
+
+            for (int i = 0; i < blockSize; ++i)
+            {
+                hostL[(size_t) off + i] = buf.getReadPointer (0)[i];
+                hostR[(size_t) off + i] = buf.getReadPointer (1)[i];
+            }
+        }
+
+        std::vector<float> offL ((size_t) total), offR ((size_t) total);
+
+        DuckingEngine eng;
+        eng.reset();
+        eng.sampleRate      = testSampleRate;
+        eng.thresholdDb     = -24.0f;
+        eng.ratio           = 1.0f + (200.0f / 10.0f) * (200.0f / 10.0f); // param 200 -> 401
+        eng.attackMs        = 3.0f;
+        eng.releaseMs       = 120.0f;
+        eng.useRms          = true;
+        eng.internalTrigger = false;
+        eng.filterOn        = true;
+        eng.hpfHz           = 120.0f;
+        eng.lpfHz           = 6000.0f;
+        eng.mix             = 1.0f;
+        eng.outputDb        = -3.0f;
+        eng.bypass          = false;
+        eng.scAvailable     = true;
+
+        eng.processSpan (mainL.data(), mainR.data(), scL.data(), scR.data(), total,
+                         offL.data(), offR.data());
+
+        const double diffSC = std::max (maxDiffOf (offL, hostL), maxDiffOf (offR, hostR));
+
+        std::printf ("  max |offline - realtime| (sidechain, filtered): %.3e\n", diffSC);
+        check (diffSC < 1e-5, "offline engine reproduces real-time DSP (sidechain, filtered)");
+
+        // ---- Variant 2: internal trigger, filter off ----
+        inst.releaseResources();
+        inst.prepareToPlay (testSampleRate, blockSize);
+
+        setParam (inst, "Trigger",   1.0f);   // Internal
+        setParam (inst, "Filter On", 0.0f);
+        setParam (inst, "Output",    0.0f);
+
+        for (int i = 0; i < total; ++i)
+        {
+            const double t = (double) i / testSampleRate;
+            mainL[(size_t) i] = 0.5f * (float) std::sin (w * 440.0 * t);
+            mainR[(size_t) i] = 0.5f * (float) std::sin (w * 440.0 * t);
+            scL[(size_t) i] = 0.0f;
+            scR[(size_t) i] = 0.0f;
+        }
+
+        for (int b = 0; b < numBlocks; ++b)
+        {
+            const int off = b * blockSize;
+            for (int i = 0; i < blockSize; ++i)
+            {
+                buf.getWritePointer (0)[i] = mainL[(size_t) off + i];
+                buf.getWritePointer (1)[i] = mainR[(size_t) off + i];
+                buf.getWritePointer (2)[i] = 0.0f;
+                buf.getWritePointer (3)[i] = 0.0f;
+            }
+
+            inst.processBlock (buf, midi);
+
+            for (int i = 0; i < blockSize; ++i)
+            {
+                hostL[(size_t) off + i] = buf.getReadPointer (0)[i];
+                hostR[(size_t) off + i] = buf.getReadPointer (1)[i];
+            }
+        }
+
+        eng.reset();
+        eng.internalTrigger = true;
+        eng.filterOn        = false;
+        eng.outputDb        = 0.0f;
+
+        eng.processSpan (mainL.data(), mainR.data(), scL.data(), scR.data(), total,
+                         offL.data(), offR.data());
+
+        const double diff2 = std::max (maxDiffOf (offL, hostL), maxDiffOf (offR, hostR));
+
+        std::printf ("  max |offline - realtime| (internal trigger) : %.3e\n", diff2);
+        check (diff2 < 1e-5, "offline engine reproduces real-time DSP (internal trigger)");
+    }
+
+    //==============================================================================
     // Parameter export check.
 
     void testParameterExport (juce::AudioPluginInstance& inst)
@@ -504,7 +666,8 @@ namespace
         const juce::StringArray expected
             { "Threshold", "Ratio", "Attack", "Release", "Detection", "Trigger",
               "Filter On", "SC HPF", "SC LPF", "Mix", "Output", "Bypass",
-              "Scope Grid", "Scope Amp Scale", "Scope Window", "Scope Zoom" };
+              "Scope Grid", "Scope Amp Scale", "Scope Window", "Scope Zoom",
+              "Scope Stack" };
 
         for (const auto& name : expected)
             check (findParam (inst, name) != nullptr, name + " is exposed to the host");
@@ -543,6 +706,7 @@ int main (int argc, char* argv[])
     testBypass (*plugin);
     testOutputTrim (*plugin);
     testSidechainFilter (*plugin);
+    testEngineIdentity (*plugin);
 
     std::printf ("\n%d / %d checks passed\n", checks - failures, checks);
     return failures == 0 ? 0 : 1;

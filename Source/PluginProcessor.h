@@ -1,6 +1,7 @@
 #pragma once
 
 #include <juce_audio_processors/juce_audio_processors.h>
+#include "DuckingEngine.h"
 #include <atomic>
 #include <vector>
 
@@ -68,6 +69,7 @@ public:
     static constexpr auto scopeAmpID  = "scopeAmp";     // 0 = Auto, 1 = dBFS
     static constexpr auto scopeWinID  = "scopeWindow";  // time-window preset index
     static constexpr auto scopeZoomID = "scopeZoom";    // 0.25 .. 4.0
+    static constexpr auto scopeStackID = "scopeStack";  // Multi view: stacked lanes instead of overlay
 
     juce::AudioProcessorValueTreeState apvts;
 
@@ -79,12 +81,13 @@ public:
 
     int getScopeRingLength() const { return scopeRingLength; }
 
-    // Copies the most recent windowSamples samples of all four channels in
-    // chronological order (oldest first) into out (4 blocks of windowSamples
-    // floats laid out as [mainL, mainR, scL, scR]). Returns the total number
-    // of samples written to the rings at the moment of the snapshot, so the
-    // caller can map display indices to absolute sample positions.
-    int64_t readScopeData (float* out, int windowSamples) const;
+    // Copies up to count samples starting at the absolute sample position
+    // fromAbs into out, laid out as six consecutive planes of the returned
+    // count: [dryL, dryR, outL, outR, scL, scR]. Older history than the ring
+    // holds is not available; the call returns the number of samples copied
+    // (0 when fromAbs is entirely out of range). Positions at or beyond the
+    // current write head are likewise not available.
+    int readScopeSpan (float* out, int64_t fromAbs, int count) const;
 
     // Beat-grid sync: the host's PPQ position at absolute ring sample S equals
     // getScopeBeatOffset() + S / samplesPerBeat. Captured on the audio thread
@@ -104,16 +107,12 @@ private:
     //==============================================================================
     double sampleRate = 44100.0;
 
-    // One-pole filter state (per sidechain channel)
-    float hpfZ[2] = { 0.0f, 0.0f };
-    float lpfZ[2] = { 0.0f, 0.0f };
-    float prevScX[2] = { 0.0f, 0.0f };
+    // Shared ducking DSP (filter + envelope + gain computer). State persists
+    // across blocks; the editor's paused preview runs its own instance.
+    DuckingEngine duckEngine;
 
-    // Envelope follower state (per trigger channel)
-    float env[2] = { 0.0f, 0.0f };
-    float prevMainX[2] = { 0.0f, 0.0f }; // only used for internal trigger (not filtered)
-
-    // Scope ring buffers: 0 = mainL, 1 = mainR, 2 = scL, 3 = scR (flat: 4 x ringLength)
+    // Scope ring buffers, six planes of ringLength samples each:
+    // 0 = dryL, 1 = dryR, 2 = outL, 3 = outR, 4 = scL, 5 = scR
     mutable juce::SpinLock scopeLock;
     std::vector<float> scopeData;
     int scopeRingLength = 8192;

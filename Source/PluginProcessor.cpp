@@ -4,19 +4,10 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstring>
 
 namespace
 {
-    // One-pole low-pass coefficient from a cutoff frequency.
-    inline float lpfCoeff (float cutoffHz, double sr)
-    {
-        const float rc = (float) (1.0 / (2.0f * juce::MathConstants<float>::pi * cutoffHz));
-        const float dt = (float) (1.0 / sr);
-        return dt / (rc + dt);
-    }
-
-    inline float decibelsToLinear (float db) { return std::pow (10.0f, db * 0.05f); }
-
     // Maps ratio parameter value (0..1000) -> real ratio (1 .. ~10001, >=1000 shown as inf)
     inline float ratioFromParamValue (float v) { return 1.0f + (v / 10.0f) * (v / 10.0f); }
 }
@@ -96,6 +87,8 @@ IAMDeafAudioProcessor::IAMDeafAudioProcessor()
                  std::make_unique<juce::AudioParameterFloat> (
                      juce::ParameterID { scopeZoomID, 1 }, "Scope Zoom",
                      juce::NormalisableRange<float> (0.25f, 4.0f, 0.01f, 0.5f), 1.0f),
+                 std::make_unique<juce::AudioParameterBool> (
+                     juce::ParameterID { scopeStackID, 1 }, "Scope Stack", false),
              })
 {
 }
@@ -119,10 +112,8 @@ void IAMDeafAudioProcessor::changeProgramName (int, const juce::String&) {}
 void IAMDeafAudioProcessor::prepareToPlay (double newSampleRate, int)
 {
     sampleRate = newSampleRate;
-    hpfZ[0] = hpfZ[1] = lpfZ[0] = lpfZ[1] = 0.0f;
-    prevScX[0] = prevScX[1] = 0.0f;
-    env[0] = env[1] = 0.0f;
-    prevMainX[0] = prevMainX[1] = 0.0f;
+    duckEngine.reset();
+    duckEngine.sampleRate = newSampleRate;
     grDb.store (0.0f);
 
     // (Re)allocate the scope rings for the new sample rate. Audio is stopped
@@ -130,7 +121,7 @@ void IAMDeafAudioProcessor::prepareToPlay (double newSampleRate, int)
     {
         const juce::SpinLock::ScopedLockType lock (scopeLock);
         scopeRingLength = juce::jmax (8192, (int) (scopeSeconds * newSampleRate));
-        scopeData.assign ((size_t) scopeRingLength * 4, 0.0f);
+        scopeData.assign ((size_t) scopeRingLength * 6, 0.0f);
         scopeWritePos = 0;
     }
 
@@ -180,32 +171,36 @@ juce::String IAMDeafAudioProcessor::ratioText (float v)
     return "1 : " + juce::String (r, 1);
 }
 
-int64_t IAMDeafAudioProcessor::readScopeData (float* out, int windowSamples) const
+int IAMDeafAudioProcessor::readScopeSpan (float* out, int64_t fromAbs, int count) const
 {
     const juce::SpinLock::ScopedLockType lock (scopeLock);
 
     const int L = scopeRingLength;
-    const int n = juce::jlimit (1, L, windowSamples);
-    const int64_t total = scopeTotalWritten.load();
+    const int64_t head = scopeTotalWritten.load();
+    const int64_t oldest = head - L;
 
-    // Ring position of the oldest wanted sample (chronological, oldest first).
-    int start = scopeWritePos - n;
-    while (start < 0)
-        start += L;
+    // Clamp to the range the ring still holds.
+    const int64_t from = std::max (fromAbs, std::max<int64_t> (oldest, 0));
+    const int64_t to = std::min (fromAbs + (int64_t) count, head);
+    if (to <= from)
+        return 0;
 
-    for (int ch = 0; ch < 4; ++ch)
+    const int n = (int) (to - from);
+    const int startPos = (int) (((from % L) + L) % L);
+
+    for (int ch = 0; ch < 6; ++ch)
     {
         const float* src = scopeData.data() + (size_t) ch * L;
         float* dst = out + (size_t) ch * n;
 
-        for (int i = 0; i < n; ++i)
-        {
-            const int pos = start + i;
-            dst[i] = src[pos >= L ? pos - L : pos];
-        }
+        // Copy with ring wrap handled as at most two contiguous chunks.
+        const int first = std::min (n, L - startPos);
+        std::memcpy (dst, src + startPos, (size_t) first * sizeof (float));
+        if (n > first)
+            std::memcpy (dst + first, src, (size_t) (n - first) * sizeof (float));
     }
 
-    return total;
+    return n;
 }
 
 //==============================================================================
@@ -257,121 +252,52 @@ void IAMDeafAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce
     const bool hasSc = scConnected && ! internal;
     scActive.store (hasSc);
 
-    // ---------------------------------------------------------------------
-    // Envelope follower / ducking engine.
-    // Attack/release in seconds -> smoothing coefficients.
-    const float atkCoef = 1.0f - std::exp (-1.0f / (float) (attackMs  * 0.001 * sampleRate));
-    const float relCoef = 1.0f - std::exp (-1.0f / (float) (releaseMs * 0.001 * sampleRate));
-    const float aLpf    = filterOn ? lpfCoeff (lpfHz, sampleRate) : 1.0f;
-    // One-pole high-pass in the form y = a * (y_prev + x - x_prev) uses
-    // a = rc / (rc + dt) = 1 - lpfCoeff() at its own cutoff frequency.
-    const float aHpf    = filterOn ? (1.0f - lpfCoeff (hpfHz, sampleRate)) : 1.0f;
-
-    // Trigger source channels: sidechain bus, or the main input (internal trigger).
-    const float* triggerL = nullptr;
-    const float* triggerR = nullptr;
-    const bool   triggerFiltered = hasSc; // filters only apply to the sidechain path
-
-    if (hasSc)
+    // Raw sidechain bus view (input bus index 1). getBusBuffer returns a view
+    // that references the host's memory, so the pointers stay valid for the
+    // whole block (and for the scope capture further below).
+    const float* scL = nullptr;
+    const float* scR = nullptr;
+    if (scConnected)
     {
-        // Sidechain bus is connected: build a view of it (input bus index 1) and
-        // read its two channels. getBusBuffer returns a view that references the
-        // host's memory, so these pointers stay valid for the whole block.
         const auto scIn = getBusBuffer (buffer, true, 1);
-        triggerL = scIn.getReadPointer (0);
-        triggerR = scIn.getReadPointer (1);
+        scL = scIn.getReadPointer (0);
+        scR = scIn.getReadPointer (1);
     }
-    else if (internal)
-    {
-        triggerL = mainIn.getReadPointer (0);
-        triggerR = mainIn.getReadPointer (1);
-    }
-
-    float gainDb = 0.0f;
-
-    if (bypass)
-    {
-        // Pure pass-through: bypass means fully transparent.
-        for (int i = 0; i < numSamples; ++i)
-        {
-            mainOut.getWritePointer (0)[i] = mainIn.getReadPointer (0)[i];
-            mainOut.getWritePointer (1)[i] = mainIn.getReadPointer (1)[i];
-        }
-    }
-    else if (triggerL != nullptr)
-    {
-        for (int i = 0; i < numSamples; ++i)
-        {
-            // ---- Sidechain filtering (HPF -> LPF, one-pole each) ----
-            float tl = triggerL[i];
-            float tr = triggerR[i];
-
-            if (triggerFiltered)
-            {
-                const float yl = aHpf * (hpfZ[0] + tl - prevScX[0]);
-                hpfZ[0] = yl;
-                prevScX[0] = tl;
-                tl = yl;
-
-                const float yr = aHpf * (hpfZ[1] + tr - prevScX[1]);
-                hpfZ[1] = yr;
-                prevScX[1] = tr;
-                tr = yr;
-
-                lpfZ[0] += aLpf * (tl - lpfZ[0]);
-                lpfZ[1] += aLpf * (tr - lpfZ[1]);
-                tl = lpfZ[0];
-                tr = lpfZ[1];
-            }
-
-            // ---- Envelope follower (Peak or RMS) ----
-            const float rl = useRms ? tl * tl : std::abs (tl);
-            const float rr = useRms ? tr * tr : std::abs (tr);
-
-            env[0] += (rl > env[0] ? atkCoef : relCoef) * (rl - env[0]);
-            env[1] += (rr > env[1] ? atkCoef : relCoef) * (rr - env[1]);
-
-            const float levelL = useRms ? std::sqrt (env[0]) : env[0];
-            const float levelR = useRms ? std::sqrt (env[1]) : env[1];
-            const float levelDb = 20.0f * std::log10 (std::max (levelL, levelR) + 1e-6f);
-
-            // ---- Gain computer (threshold + ratio) ----
-            float targetDb = 0.0f;
-            if (levelDb > threshold)
-            {
-                const float over = levelDb - threshold;
-                const float outDb = (ratio >= 999.0f) ? threshold : threshold + over / ratio;
-                targetDb = outDb - levelDb;
-            }
-
-            // Mix: 0% = no ducking, 100% = full ducking.
-            gainDb = mix * targetDb;
-
-            // ---- Apply gain + output trim to the main signal ----
-            const float g = decibelsToLinear (gainDb + outputDb);
-            mainOut.getWritePointer (0)[i] = mainIn.getReadPointer (0)[i] * g;
-            mainOut.getWritePointer (1)[i] = mainIn.getReadPointer (1)[i] * g;
-        }
-    }
-    else
-    {
-        // Bypass, internal-trigger-less pass-through, or no trigger source.
-        for (int i = 0; i < numSamples; ++i)
-        {
-            const float g = decibelsToLinear (outputDb);
-            mainOut.getWritePointer (0)[i] = mainIn.getReadPointer (0)[i] * g;
-            mainOut.getWritePointer (1)[i] = mainIn.getReadPointer (1)[i] * g;
-        }
-        gainDb = 0.0f;
-    }
-
-    grDb.store (std::max (0.0f, -gainDb));
 
     // ---------------------------------------------------------------------
-    // Oscilloscope capture: main OUTPUT (so ducking is visible) + raw sidechain.
+    // Run the shared ducking engine. The editor's paused "preview" re-render
+    // runs the very same code, so what the scope shows while paused is what
+    // the current settings would do to the frozen audio.
+    duckEngine.sampleRate      = sampleRate;
+    duckEngine.thresholdDb     = threshold;
+    duckEngine.ratio           = ratio;
+    duckEngine.attackMs        = attackMs;
+    duckEngine.releaseMs       = releaseMs;
+    duckEngine.useRms          = useRms;
+    duckEngine.internalTrigger = internal;
+    duckEngine.filterOn        = filterOn;
+    duckEngine.hpfHz           = hpfHz;
+    duckEngine.lpfHz           = lpfHz;
+    duckEngine.mix             = mix;
+    duckEngine.outputDb        = outputDb;
+    duckEngine.bypass          = bypass;
+    duckEngine.scAvailable     = scConnected;
+
+    duckEngine.processSpan (mainIn.getReadPointer (0), mainIn.getReadPointer (1),
+                            scL, scR, numSamples,
+                            mainOut.getWritePointer (0), mainOut.getWritePointer (1));
+
+    grDb.store (std::max (0.0f, -duckEngine.lastGainDb));
+
+    // ---------------------------------------------------------------------
+    // Oscilloscope capture, six planes: dry main input, processed output and
+    // the raw sidechain bus. Dry + SC let the editor re-render the frozen
+    // audio with the current settings while paused (preview mode).
     {
         const juce::SpinLock::ScopedLockType lock (scopeLock);
 
+        const float* dryL = mainIn.getReadPointer (0);
+        const float* dryR = mainIn.getReadPointer (1);
         const float* outL = mainOut.getReadPointer (0);
         const float* outR = mainOut.getReadPointer (1);
         const int L = scopeRingLength;
@@ -379,10 +305,12 @@ void IAMDeafAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce
         for (int i = 0; i < numSamples; ++i)
         {
             const int pos = (scopeWritePos + i) % L;
-            scopeData[(size_t) pos]         = outL[i];
-            scopeData[(size_t) L + pos]     = outR[i];
-            scopeData[(size_t) 2 * L + pos] = hasSc ? triggerL[i] : 0.0f;
-            scopeData[(size_t) 3 * L + pos] = hasSc ? triggerR[i] : 0.0f;
+            scopeData[(size_t) 0 * L + pos] = dryL[i];
+            scopeData[(size_t) 1 * L + pos] = dryR[i];
+            scopeData[(size_t) 2 * L + pos] = outL[i];
+            scopeData[(size_t) 3 * L + pos] = outR[i];
+            scopeData[(size_t) 4 * L + pos] = scL != nullptr ? scL[i] : 0.0f;
+            scopeData[(size_t) 5 * L + pos] = scR != nullptr ? scR[i] : 0.0f;
         }
 
         scopeWritePos = (scopeWritePos + numSamples) % L;

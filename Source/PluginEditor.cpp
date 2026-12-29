@@ -1,6 +1,12 @@
 #include "PluginProcessor.h"
 #include "PluginEditor.h"
 
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <cmath>
+#include <cstring>
+#include <limits>
 #include <utility>
 
 namespace
@@ -95,6 +101,125 @@ namespace
     };
 
     constexpr int numWindowPresets = (int) (sizeof (windowPresets) / sizeof (windowPresets[0]));
+
+    //========================================================================
+    // Scope rendering helpers
+    //
+    // PlaneAccess reads the six scope planes (dryL, dryR, outL, outR, scL,
+    // scR) by absolute sample position, either from the editor-side ring
+    // mirror or from contiguous frozen/preview buffers.
+    struct PlaneAccess
+    {
+        const float* planes[6] = { nullptr, nullptr, nullptr, nullptr, nullptr, nullptr };
+        int len = 0;              // samples per plane
+        int64_t base = 0;         // absolute position stored at index 0 (non-ring mode)
+        bool ring = false;        // index = abs mod len
+        int64_t validFrom = 0;    // oldest absolute position holding valid data
+        int64_t validTo = 0;      // one past the newest absolute position
+
+        float at (int ch, int64_t abs) const
+        {
+            if (planes[ch] == nullptr || len <= 0 || abs < validFrom || abs >= validTo)
+                return 0.0f;
+
+            const int64_t i = ring ? (((abs % len) + len) % len) : (abs - base);
+            if (i < 0 || i >= len)
+                return 0.0f;
+
+            return planes[ch][(size_t) i];
+        }
+    };
+
+    // One trace resampled to exactly one column (pixel) of the scope width.
+    // Zoomed out (>= 2 samples per column): per-column min/max envelope.
+    // Zoomed in: linear interpolation at the column centre.
+    struct TraceColumns
+    {
+        bool envelope = false;
+        std::vector<float> vals;            // size W (interpolation mode)
+        std::vector<float> mins, maxs;      // size W (envelope mode)
+
+        void prepare (int w, bool env)
+        {
+            envelope = env;
+            vals.assign ((size_t) w, 0.0f);
+            if (env)
+            {
+                mins.assign ((size_t) w, 0.0f);
+                maxs.assign ((size_t) w, 0.0f);
+            }
+            else
+            {
+                mins.clear();
+                maxs.clear();
+            }
+        }
+
+        float peak() const
+        {
+            float p = 0.0f;
+            if (envelope)
+            {
+                for (int c = 0; c < (int) vals.size(); ++c)
+                    p = std::max ({ p, std::abs (mins[(size_t) c]), std::abs (maxs[(size_t) c]) });
+            }
+            else
+            {
+                for (float v : vals)
+                    p = std::max (p, std::abs (v));
+            }
+            return p;
+        }
+    };
+
+    void fillTraceColumns (const PlaneAccess& src, int chL, int chR, bool sum,
+                           double startAbs, double nSamples, int W, TraceColumns& out)
+    {
+        const double spc = nSamples / (double) W;   // samples per column
+        const bool envelope = spc >= 2.0;
+        out.prepare (W, envelope);
+
+        for (int c = 0; c < W; ++c)
+        {
+            const double a = startAbs + (double) c * spc;
+            const double b = a + spc;
+
+            if (envelope)
+            {
+                const int64_t i0 = (int64_t) std::floor (a);
+                const int64_t i1 = (int64_t) std::ceil (b);
+
+                float mn = std::numeric_limits<float>::max();
+                float mx = -std::numeric_limits<float>::max();
+
+                for (int64_t i = i0; i < i1; ++i)
+                {
+                    const float v = sum ? 0.5f * (src.at (chL, i) + src.at (chR, i))
+                                        : src.at (chL, i);
+                    mn = std::min (mn, v);
+                    mx = std::max (mx, v);
+                }
+
+                if (i1 <= i0) { mn = 0.0f; mx = 0.0f; }
+
+                out.mins[(size_t) c] = mn;
+                out.maxs[(size_t) c] = mx;
+            }
+            else
+            {
+                const double p = (a + b) * 0.5;      // column centre
+                const int64_t i = (int64_t) std::floor (p);
+                const float f = (float) (p - (double) i);
+
+                const float v0 = sum ? 0.5f * (src.at (chL, i) + src.at (chR, i))
+                                     : src.at (chL, i);
+                const float v1 = sum ? 0.5f * (src.at (chL, i + 1) + src.at (chR, i + 1))
+                                     : src.at (chL, i + 1);
+
+                out.vals[(size_t) c] = v0 + (v1 - v0) * f;
+            }
+        }
+    }
 } // namespace
 
 //==============================================================================
@@ -324,6 +449,7 @@ IAMDeafAudioProcessorEditor::IAMDeafAudioProcessorEditor (IAMDeafAudioProcessor&
       ampScaleToggle (apvts, IAMDeafAudioProcessor::scopeAmpID, "Auto", "dB"),
       presetsBtn ("Presets"),
       pauseBtn ("Pause"),
+      stackBtn ("Stack"),
       scStatusLabel()
 {
     setSize (820, 600);
@@ -331,11 +457,7 @@ IAMDeafAudioProcessorEditor::IAMDeafAudioProcessorEditor (IAMDeafAudioProcessor&
     setResizeLimits (820, 600, 1600, 1100);
     setLookAndFeel (&deafLookAndFeel);
 
-    // The timer replaces these with properly sized buffers on its first tick.
-    displayWindow = 8192;
-    scopeBuf.assign ((size_t) displayWindow * 4, 0.0f);
-    sumBuf.assign ((size_t) displayWindow, 0.0f);
-    scSumBuf.assign ((size_t) displayWindow, 0.0f);
+    // The scope buffers are sized by the timer/pipeline on the first tick.
 
     // ---- Left column ----
     addAndMakeVisible (knobThreshold);
@@ -386,10 +508,29 @@ IAMDeafAudioProcessorEditor::IAMDeafAudioProcessorEditor (IAMDeafAudioProcessor&
     addAndMakeVisible (gridToggle);
     addAndMakeVisible (ampScaleToggle);
     addAndMakeVisible (pauseBtn);
+    addAndMakeVisible (stackBtn);
     addAndMakeVisible (windowCombo);
 
+    // Pause freezes the scope AND enables inspection: wheel-zoom and drag-pan
+    // work on the frozen data, and changing any setting re-renders it offline
+    // with the current parameters (preview mode).
     pauseBtn.setClickingTogglesState (true);
-    pauseBtn.onClick = [this] { paused = pauseBtn.getToggleState(); };
+    pauseBtn.onClick = [this]
+    {
+        paused = pauseBtn.getToggleState();
+
+        if (paused)
+            freezeScope();
+        else
+        {
+            dispInit = false;           // snap to the live head on resume
+            previewValid = false;
+            previewCacheValid = false;
+        }
+    };
+
+    stackBtn.setClickingTogglesState (true);
+    stackBtn.setTooltip ("Multi view: show traces as stacked rows instead of overlaying them");
 
     for (int i = 0; i < numWindowPresets; ++i)
         windowCombo.addItem (windowPresets[i].name, i);
@@ -426,6 +567,7 @@ IAMDeafAudioProcessorEditor::IAMDeafAudioProcessorEditor (IAMDeafAudioProcessor&
     trMainRAtt   = std::make_unique<juce::AudioProcessorValueTreeState::ButtonAttachment> (apvts, IAMDeafAudioProcessor::trMainRID,   trMainRBtn);
     trSideLAtt   = std::make_unique<juce::AudioProcessorValueTreeState::ButtonAttachment> (apvts, IAMDeafAudioProcessor::trSideLID,   trSideLBtn);
     trSideRAtt   = std::make_unique<juce::AudioProcessorValueTreeState::ButtonAttachment> (apvts, IAMDeafAudioProcessor::trSideRID,   trSideRBtn);
+    stackAtt     = std::make_unique<juce::AudioProcessorValueTreeState::ButtonAttachment> (apvts, IAMDeafAudioProcessor::scopeStackID, stackBtn);
 
     startTimerHz (60);
 }
@@ -458,10 +600,9 @@ void IAMDeafAudioProcessorEditor::applyPreset (int presetID)
 
 void IAMDeafAudioProcessorEditor::updateViewControls()
 {
-    const bool multi = viewToggle.isEnabled() // always true; read param below
-                       && (apvts.getParameter (IAMDeafAudioProcessor::viewID) != nullptr)
-                       && (static_cast<juce::AudioParameterFloat*> (apvts.getParameter (IAMDeafAudioProcessor::viewID))
-                               ->get() >= 0.5f);
+    const bool multi = (apvts.getParameter (IAMDeafAudioProcessor::viewID) != nullptr)
+                    && (static_cast<juce::AudioParameterFloat*> (apvts.getParameter (IAMDeafAudioProcessor::viewID))
+                            ->get() >= 0.5f);
 
     sourceToggle.setEnabled (!multi);
     splitBtn.setEnabled     (!multi);
@@ -472,6 +613,7 @@ void IAMDeafAudioProcessorEditor::updateViewControls()
     trMainRBtn.setEnabled   (multi);
     trSideLBtn.setEnabled   (multi);
     trSideRBtn.setEnabled   (multi);
+    stackBtn.setEnabled     (multi);
 
     const bool filterOn = filterOnBtn.getToggleState();
     knobHpf.setEnabled (filterOn);
@@ -517,9 +659,10 @@ void IAMDeafAudioProcessorEditor::resized()
 
     // Scope toolbar
     gridToggle.setBounds    (280,  92, 120, 24);
-    ampScaleToggle.setBounds (408, 92, 120, 24);
+    ampScaleToggle.setBounds (408,  92, 120, 24);
     windowCombo.setBounds   (536,  92, 110, 24);
     pauseBtn.setBounds      (654,  92,  70, 24);
+    stackBtn.setBounds      (730,  92,  80, 24);
 
     // Trace toggles + status anchored to the bottom.
     const int traceY = H - 90, traceH = 28, traceW = 81, gap = 6;
@@ -592,9 +735,12 @@ void IAMDeafAudioProcessorEditor::drawGainMeter (juce::Graphics& g, juce::Rectan
                       area.reduced (6, 0), juce::Justification::centred, 1);
 }
 
+//==============================================================================
 void IAMDeafAudioProcessorEditor::drawScope (juce::Graphics& g, juce::Rectangle<int> area)
 {
     auto r = area.toFloat();
+    const int W = juce::jmax (1, area.getWidth());
+    const int H = juce::jmax (1, area.getHeight());
 
     // Background, clipped to the scope area
     g.saveState();
@@ -603,130 +749,376 @@ void IAMDeafAudioProcessorEditor::drawScope (juce::Graphics& g, juce::Rectangle<
     g.setColour (juce::Colour (0xFF0A0A0C));
     g.fillRoundedRectangle (r, 8.0f);
 
-    const int N = juce::jmax (1, displayWindow);
-    const float* data = scopeBuf.data();
+    // ---- Read view state ----
     const bool dBMode = getParamValue (IAMDeafAudioProcessor::scopeAmpID) >= 0.5f;
+    const int  view   = (getParamValue (IAMDeafAudioProcessor::viewID)   >= 0.5f) ? 1 : 0;
+    const int  source = (getParamValue (IAMDeafAudioProcessor::sourceID) >= 0.5f) ? 1 : 0;
+    const bool split  = splitBtn.getToggleState();
+    const bool stack  = view == 1 && stackBtn.getToggleState();
 
-    // Time grid (beat lines or ms ruler)
-    drawScopeGrid (g, area, N, snapshotTotal);
+    // ---- Time window + plane source ----
+    PlaneAccess src;
+    double nSamples = 0.0;
+    double startAbs = 0.0;
+    bool haveData = false;
 
-    // Faint horizontal reference lines in Auto amp mode
-    if (!dBMode)
+    if (paused)
+    {
+        if (frozenLen > 0)
+        {
+            nSamples = pausedWindowSamples();
+            startAbs = pausedStart;
+            haveData = true;
+
+            for (int ch = 0; ch < 6; ++ch)
+                src.planes[ch] = frozenBuf.data() + (size_t) ch * frozenLen;
+
+            src.len = frozenLen;
+            src.ring = false;
+            src.base = frozenValidFrom;
+            src.validFrom = frozenValidFrom;
+            src.validTo = frozenValidFrom + frozenLen;
+
+            if (previewValid)
+            {
+                // Swap in the offline re-render: main planes become the
+                // simulated output, sidechain planes the filtered trigger.
+                src.planes[2] = previewOutL.data();
+                src.planes[3] = previewOutR.data();
+                src.planes[4] = previewTrigL.data();
+                src.planes[5] = previewTrigR.data();
+            }
+        }
+    }
+    else
+    {
+        nSamples = displayWindow;
+        startAbs = dispTotal - nSamples;   // smoothed timebase: glides, never steps
+
+        if (mirrorValid && !mirrorBuf.empty())
+        {
+            for (int ch = 0; ch < 6; ++ch)
+                src.planes[ch] = mirrorBuf.data() + (size_t) ch * mirrorRingLen;
+
+            src.len = mirrorRingLen;
+            src.ring = true;
+            src.validFrom = mirrorValidFrom;
+            src.validTo = mirrorAbsEnd;
+            haveData = true;
+        }
+    }
+
+    // ---- Time grid (beat lines or ms ruler) ----
+    drawScopeGrid (g, area, startAbs, nSamples);
+
+    // ---- Build the trace list for the current view ----
+    struct Trace
+    {
+        int chL, chR;
+        bool sum;
+        float yOff;        // vertical pixel offset (L/R split view)
+        int lane;          // >= 0: stack-mode lane index
+        juce::Colour colour;
+        juce::String label;
+    };
+
+    std::vector<Trace> traces;
+
+    if (view == 0) // ---- Single view ----
+    {
+        const int baseCh = (source == 0) ? 2 : 4;   // outL / scL
+        const juce::Colour c  = (source == 0) ? accentBlue   : accentGreen;
+        const juce::Colour c2 = (source == 0) ? accentBlueLt : accentGreenLt;
+
+        if (!split)
+            traces.push_back ({ baseCh, baseCh + 1, true, 0.0f, -1, c,
+                                source == 0 ? "Main" : "Sidechain" });
+        else
+        {
+            const float halfH = (float) H * 0.24f;
+            traces.push_back ({ baseCh,     baseCh,     false, -halfH, -1, c,  juce::String() });
+            traces.push_back ({ baseCh + 1, baseCh + 1, false,  halfH, -1, c2, juce::String() });
+        }
+    }
+    else // ---- Multi view ----
+    {
+        struct Cand { bool on; int chL, chR; bool sum; juce::Colour c; juce::String label; };
+
+        const Cand cands[] =
+        {
+            { trMainSumBtn.getToggleState(), 2, 3, true,  accentBlue,    "Main Sum" },
+            { trSideSumBtn.getToggleState(), 4, 5, true,  accentGreen,   "SC Sum"   },
+            { trMainLBtn.getToggleState(),   2, 2, false, accentBlue,    "Main L"   },
+            { trMainRBtn.getToggleState(),   3, 3, false, accentBlueLt,  "Main R"   },
+            { trSideLBtn.getToggleState(),   4, 4, false, accentGreen,   "SC L"     },
+            { trSideRBtn.getToggleState(),   5, 5, false, accentGreenLt, "SC R"     },
+        };
+
+        int laneIdx = 0;
+        for (const auto& c : cands)
+            if (c.on)
+                traces.push_back ({ c.chL, c.chR, c.sum, 0.0f, stack ? laneIdx++ : -1,
+                                    c.c, c.label });
+    }
+
+    const int laneCount = stack ? (int) traces.size() : 1;
+    const float laneH = (float) H / (float) juce::jmax (1, laneCount);
+
+    // ---- Resample every visible trace to one column (pixel) ----
+    std::vector<TraceColumns> cols (traces.size());
+
+    if (haveData)
+        for (size_t t = 0; t < traces.size(); ++t)
+            fillTraceColumns (src, traces[t].chL, traces[t].chR, traces[t].sum,
+                              startAbs, nSamples, W, cols[t]);
+
+    // ---- Auto scale (global, or per lane in stack mode) ----
+    if (haveData && !dBMode)
+    {
+        if (!stack)
+        {
+            float peak = 0.0f;
+            for (const auto& cc : cols)
+                peak = std::max (peak, cc.peak());
+
+            const float target = (peak > 0.005f) ? (1.0f / peak) : 1.0f;
+            autoScale += (target - autoScale) * 0.08f;
+        }
+        else
+        {
+            if ((int) laneScales.size() != (int) traces.size())
+                laneScales.assign (traces.size(), autoScale);
+
+            for (size_t t = 0; t < traces.size(); ++t)
+            {
+                const float target = (cols[t].peak() > 0.005f) ? (1.0f / cols[t].peak()) : 1.0f;
+                laneScales[t] += (target - laneScales[t]) * 0.08f;
+            }
+        }
+    }
+
+    // ---- Grids and lane furniture ----
+    auto drawDbGrid = [&] (float cy, float halfScale, bool withLabels)
+    {
+        g.setFont (juce::Font (juce::FontOptions (10.0f)));
+
+        for (const float db : { 0.0f, -6.0f, -12.0f, -18.0f, -24.0f, -30.0f })
+        {
+            const float dy = std::pow (10.0f, db * 0.05f) * halfScale;
+            if (dy < 3.0f)
+                continue;
+
+            g.setColour (juce::Colours::white.withAlpha (db == 0.0f ? 0.12f : 0.07f));
+            g.drawHorizontalLine ((int) (cy - dy), r.getX(), r.getRight());
+            g.drawHorizontalLine ((int) (cy + dy), r.getX(), r.getRight());
+
+            if (db != 0.0f && withLabels)
+            {
+                g.setColour (juce::Colours::white.withAlpha (0.35f));
+                g.drawText (juce::String ((int) db) + " dB",
+                            (int) (r.getRight() - 46), (int) (cy - dy - 13), 42, 11,
+                            juce::Justification::right);
+            }
+        }
+    };
+
+    // Faint horizontal reference lines in Auto amp mode (non-stack only)
+    if (!dBMode && !stack)
     {
         g.setColour (juce::Colours::white.withAlpha (0.05f));
         for (int i = 1; i < 4; ++i)
             g.drawHorizontalLine ((int) (r.getY() + r.getHeight() * i / 4.0f), r.getX(), r.getRight());
     }
 
-    // ---- Read view state ----
-    const int view   = (getParamValue (IAMDeafAudioProcessor::viewID)   >= 0.5f) ? 1 : 0;
-    const int source = (getParamValue (IAMDeafAudioProcessor::sourceID) >= 0.5f) ? 1 : 0;
-    const bool split = splitBtn.getToggleState();
-
     // dBFS amplitude grid
     if (dBMode)
     {
-        g.setFont (juce::Font (juce::FontOptions (10.0f)));
-        for (const float db : { 0.0f, -6.0f, -12.0f, -18.0f, -24.0f, -30.0f })
+        if (stack)
         {
-            const float dy = std::pow (10.0f, db * 0.05f) * r.getHeight() * 0.42f;
-            if (dy < 3.0f)
-                continue;
-
-            g.setColour (juce::Colours::white.withAlpha (db == 0.0f ? 0.12f : 0.07f));
-            g.drawHorizontalLine ((int) (r.getCentreY() - dy), r.getX(), r.getRight());
-            g.drawHorizontalLine ((int) (r.getCentreY() + dy), r.getX(), r.getRight());
-
-            if (db != 0.0f)
-            {
-                g.setColour (juce::Colours::white.withAlpha (0.35f));
-                g.drawText (juce::String ((int) db) + " dB",
-                            (int) (r.getRight() - 46), (int) (r.getCentreY() - dy - 13), 42, 11,
-                            juce::Justification::right);
-            }
+            for (int i = 0; i < laneCount; ++i)
+                drawDbGrid (r.getY() + laneH * ((float) i + 0.5f), laneH * 0.42f, i == 0);
+        }
+        else
+        {
+            drawDbGrid (r.getCentreY(), (float) H * 0.42f, true);
         }
     }
 
-    // Centre line
-    g.setColour (juce::Colours::white.withAlpha (0.15f));
-    g.drawHorizontalLine ((int) r.getCentreY(), r.getX(), r.getRight());
-
-    const float yScale = (dBMode ? 1.0f : autoScale) * r.getHeight() * 0.42f;
-    const float halfH  = r.getHeight() * 0.24f;
-
-    auto drawTrace = [&] (const float* buf, juce::Colour colour, float yOff)
+    if (haveData)
     {
-        juce::Path path;
-        for (int i = 0; i < N; ++i)
+        if (stack)
         {
-            const float x = r.getX() + (float) i / (float) (N - 1) * r.getWidth();
-            const float y = r.getCentreY() + yOff + buf[i] * yScale;
-            if (i == 0) path.startNewSubPath (x, y);
-            else        path.lineTo (x, y);
-        }
-        g.setColour (colour);
-        g.strokePath (path, juce::PathStrokeType (1.4f));
-    };
-
-    if (view == 0) // ---- Single view ----
-    {
-        if (source == 0) // Main
-        {
-            if (!split)
-                drawTrace (sumBuf.data(), accentBlue, 0.0f);
-            else
+            // Lane separators, centre lines and labels
+            for (int i = 0; i < laneCount; ++i)
             {
-                drawTrace (data,           accentBlue,   -halfH); // Main L
-                drawTrace (data + N,       accentBlueLt,  halfH); // Main R
+                const float top = r.getY() + laneH * (float) i;
+                const float cy  = top + laneH * 0.5f;
+
+                if (i > 0)
+                {
+                    g.setColour (juce::Colours::white.withAlpha (0.10f));
+                    g.drawHorizontalLine ((int) top, r.getX(), r.getRight());
+                }
+
+                g.setColour (juce::Colours::white.withAlpha (0.12f));
+                g.drawHorizontalLine ((int) cy, r.getX(), r.getRight());
+
+                g.setFont (juce::Font (juce::FontOptions (10.0f)));
+                g.setColour (juce::Colours::white.withAlpha (0.45f));
+                g.drawText (traces[(size_t) i].label,
+                            (int) (r.getX() + 6), (int) (top + 3), 90, 12,
+                            juce::Justification::left);
             }
         }
-        else // Sidechain
+        else
         {
-            if (!split)
-                drawTrace (scSumBuf.data(), accentGreen, 0.0f);
+            // Centre line
+            g.setColour (juce::Colours::white.withAlpha (0.15f));
+            g.drawHorizontalLine ((int) r.getCentreY(), r.getX(), r.getRight());
+        }
+
+        // ---- Traces ----
+        auto drawOneTrace = [&] (size_t t)
+        {
+            const auto& tr = traces[t];
+            const auto& cc = cols[t];
+
+            float cy, scaleY;
+            if (stack)
+            {
+                cy = r.getY() + laneH * ((float) tr.lane + 0.5f);
+                scaleY = (dBMode ? 1.0f : laneScales[t]) * laneH * 0.42f;
+            }
+            else if (tr.yOff != 0.0f)   // L/R split: fit into the respective half
+            {
+                cy = r.getCentreY();
+                scaleY = (dBMode ? 1.0f : autoScale) * (float) H * 0.20f;
+            }
             else
             {
-                drawTrace (data + 2 * N, accentGreen,   -halfH); // SC L
-                drawTrace (data + 3 * N, accentGreenLt,  halfH); // SC R
+                cy = r.getCentreY();
+                scaleY = (dBMode ? 1.0f : autoScale) * (float) H * 0.42f;
             }
+
+            if (cc.envelope)
+            {
+                // Zoomed out: one min/max bar per pixel column (classic scope)
+                g.setColour (tr.colour);
+
+                for (int c = 0; c < W; ++c)
+                {
+                    const float yTop = cy + tr.yOff - cc.maxs[(size_t) c] * scaleY;
+                    const float yBot = cy + tr.yOff - cc.mins[(size_t) c] * scaleY;
+                    const float y0 = std::min (yTop, yBot);
+                    const float y1 = std::max (yTop, yBot);
+                    g.fillRect ((float) (area.getX() + c), y0, 1.0f,
+                                juce::jmax (0.8f, y1 - y0));
+                }
+            }
+            else
+            {
+                // Zoomed in: interpolated polyline, one point per pixel
+                juce::Path path;
+
+                for (int c = 0; c < W; ++c)
+                {
+                    const float x = r.getX() + (float) c + 0.5f;
+                    const float y = cy + tr.yOff - cc.vals[(size_t) c] * scaleY;
+                    if (c == 0) path.startNewSubPath (x, y);
+                    else        path.lineTo (x, y);
+                }
+
+                g.setColour (tr.colour);
+                g.strokePath (path, juce::PathStrokeType (1.4f));
+            }
+        };
+
+        for (size_t t = 0; t < traces.size(); ++t)
+            drawOneTrace (t);
+
+        // ---- GR preview overlay (paused + previewed): the offline gain
+        // envelope as a thin green line, -60 dB at the bottom of the scale ----
+        if (paused && previewValid && !stack && frozenLen > 0)
+        {
+            const double spc = nSamples / (double) W;
+            const float cyG = r.getCentreY();
+
+            auto gainAt = [&] (int64_t s) -> float
+            {
+                if (s < frozenValidFrom || s >= frozenValidFrom + frozenLen)
+                    return 0.0f;
+                return previewGainDb[(size_t) (s - frozenValidFrom)];
+            };
+
+            juce::Path grPath;
+            for (int c = 0; c < W; ++c)
+            {
+                const double p = pausedStart + ((double) c + 0.5) * spc;
+                const int64_t i = (int64_t) std::floor (p);
+                const float f = (float) (p - (double) i);
+                const float g0 = gainAt (i), g1 = gainAt (i + 1);
+                const float gv = g0 + (g1 - g0) * f;
+                const float frac = juce::jlimit (0.0f, 1.0f, -gv / 60.0f);
+                const float x = r.getX() + (float) c + 0.5f;
+                const float y = cyG + frac * ((float) H * 0.42f);
+
+                if (c == 0) grPath.startNewSubPath (x, y);
+                else        grPath.lineTo (x, y);
+            }
+
+            g.setColour (accentGreen.withAlpha (0.55f));
+            g.strokePath (grPath, juce::PathStrokeType (1.2f));
         }
-    }
-    else // ---- Multi view: overlay enabled traces ----
-    {
-        if (trMainSumBtn.getToggleState()) drawTrace (sumBuf.data(),   accentBlue,    0.0f);
-        if (trSideSumBtn.getToggleState()) drawTrace (scSumBuf.data(), accentGreen,   0.0f);
-        if (trMainLBtn.getToggleState())   drawTrace (data,            accentBlue,    0.0f);
-        if (trMainRBtn.getToggleState())   drawTrace (data + N,        accentBlueLt,  0.0f);
-        if (trSideLBtn.getToggleState())   drawTrace (data + 2 * N,    accentGreen,   0.0f);
-        if (trSideRBtn.getToggleState())   drawTrace (data + 3 * N,    accentGreenLt, 0.0f);
     }
 
     // ---- Corner readouts ----
     g.setFont (juce::Font (juce::FontOptions (10.5f)));
-
-    // Time-window info (top right)
-    const int winIdx = windowPresetIndex();
-    const double zoom = juce::jlimit (0.25, 4.0, (double) getParamValue (IAMDeafAudioProcessor::scopeZoomID));
-    const double secs = windowPresetSeconds (winIdx) / zoom;
     g.setColour (juce::Colours::white.withAlpha (0.4f));
-    g.drawText (windowPresets[winIdx].name + "  -  " + juce::String (secs, 2) + " s  -  "
-                 + juce::String (zoom, 1) + "x",
-                (int) (r.getX() + 8), (int) (r.getY() + 5), 280, 13, juce::Justification::left);
 
-    // Auto-scale readout (bottom left, Auto mode only)
-    if (!dBMode)
+    const int winIdx = windowPresetIndex();
+
+    if (paused)
+    {
+        const double secs = nSamples / audioProcessor.getSampleRate();
+        g.drawText (windowPresets[winIdx].name + "  -  " + juce::String (secs, 3) + " s  -  frozen "
+                     + juce::String (pausedZoom, 1) + "x",
+                    (int) (r.getX() + 8), (int) (r.getY() + 5), 280, 13,
+                    juce::Justification::left);
+    }
+    else
+    {
+        const double zoom = juce::jlimit (0.25, 4.0, (double) getParamValue (IAMDeafAudioProcessor::scopeZoomID));
+        const double secs = windowPresetSeconds (winIdx) / zoom;
+        g.drawText (windowPresets[winIdx].name + "  -  " + juce::String (secs, 2) + " s  -  "
+                     + juce::String (zoom, 1) + "x",
+                    (int) (r.getX() + 8), (int) (r.getY() + 5), 280, 13,
+                    juce::Justification::left);
+    }
+
+    // Auto-scale readout (bottom left, Auto mode, non-stack)
+    if (!dBMode && !stack)
     {
         const float peakDb = (autoScale > 0.0001f) ? -20.0f * std::log10 (autoScale) : 60.0f;
         g.setColour (juce::Colours::white.withAlpha (0.4f));
         g.drawText ("Auto  FS ~ " + juce::String (peakDb, 1) + " dBFS",
-                    (int) (r.getX() + 8), (int) (r.getBottom() - 18), 200, 13, juce::Justification::left);
+                    (int) (r.getX() + 8), (int) (r.getBottom() - 18), 200, 13,
+                    juce::Justification::left);
     }
 
+    // ---- Pause / preview badge + interaction hint (top right) ----
     if (paused)
     {
         g.setColour (juce::Colour (0xFFFFB300));
-        g.setFont (juce::Font (juce::FontOptions (12.0f, juce::Font::bold)));
-        g.drawText ("PAUSED", (int) (r.getRight() - 80), (int) (r.getY() + 5), 72, 15, juce::Justification::right);
+        g.setFont (juce::Font (juce::FontOptions (11.5f, juce::Font::bold)));
+        g.drawText (previewValid ? "PAUSED - PREVIEW" : "PAUSED",
+                    (int) (r.getRight() - 150), (int) (r.getY() + 5), 142, 15,
+                    juce::Justification::right);
+
+        g.setColour (juce::Colours::white.withAlpha (0.35f));
+        g.setFont (juce::Font (juce::FontOptions (10.0f)));
+        g.drawText ("wheel: zoom   drag: pan   double-click: reset",
+                    (int) (r.getRight() - 268), (int) (r.getY() + 21), 260, 13,
+                    juce::Justification::right);
     }
 
     // Hint when the sidechain is silent / not connected
@@ -745,32 +1137,50 @@ void IAMDeafAudioProcessorEditor::drawScope (juce::Graphics& g, juce::Rectangle<
 
 //==============================================================================
 void IAMDeafAudioProcessorEditor::drawScopeGrid (juce::Graphics& g, const juce::Rectangle<int> area,
-                                                 int N, int64_t snapTotal) const
+                                                 double startAbs, double nSamples) const
 {
+    if (nSamples < 1.0)
+        return;
+
     auto r = area.toFloat();
     const bool beatMode = getParamValue (IAMDeafAudioProcessor::scopeGridID) < 0.5f;
     const double sr = audioProcessor.getSampleRate();
+
+    const auto xOf = [&] (double absPos)
+    {
+        return r.getX() + (float) ((absPos - startAbs) / nSamples * (double) r.getWidth());
+    };
+
+    // Transport state: while paused, use the frozen snapshot so the grid
+    // stays locked to the frozen waveform instead of the live playhead.
+    const juce::Optional<double> bpm = paused ? frozenBpm : hostBpm;
+    const bool   beatValid = paused ? frozenBeatValid : audioProcessor.isScopeBeatOffsetValid();
+    const double beatOff   = paused ? frozenBeatOffset : audioProcessor.getScopeBeatOffset();
 
     // Millisecond ruler: lines at a "nice" interval, counted back from the
     // right edge (the newest sample).
     auto drawMsRuler = [&] ()
     {
-        double intervalMs = (double) N / 6.0 / sr * 1000.0;
+        double intervalMs = nSamples / 6.0 / sr * 1000.0;
         const double mag = std::pow (10.0, std::floor (std::log10 (juce::jmax (0.1, intervalMs))));
         const double norm = intervalMs / mag;
         intervalMs = (norm < 1.5 ? 1.0 : (norm < 3.5 ? 2.0 : (norm < 7.5 ? 5.0 : 10.0))) * mag;
 
         const int64_t interval = juce::jmax<int64_t> (1, (int64_t) (intervalMs * sr / 1000.0));
-        const int64_t first = snapTotal - N;
-        const int64_t last = snapTotal - 1;
+        const int64_t first = (int64_t) std::ceil (startAbs);
+        const int64_t last  = (int64_t) std::floor (startAbs + nSamples) - 1;
+        if (last < first)
+            return;
 
-        int64_t s = ((first + interval - 1) / interval) * interval; // first multiple >= first
+        // First multiple of the interval >= first (correct for negatives too).
+        const int64_t q = (first >= 0) ? ((first + interval - 1) / interval)
+                                       : (- ((-first) / interval));
+        int64_t s = q * interval;
 
         g.setFont (juce::Font (juce::FontOptions (10.0f)));
         for (; s <= last; s += interval)
         {
-            const int i = (int) (s - first);
-            const float x = r.getX() + (float) i / (float) (N - 1) * r.getWidth();
+            const float x = xOf ((double) s);
 
             g.setColour (juce::Colours::white.withAlpha (0.08f));
             g.drawVerticalLine ((int) x, r.getY(), r.getBottom());
@@ -782,23 +1192,16 @@ void IAMDeafAudioProcessorEditor::drawScopeGrid (juce::Graphics& g, const juce::
         }
     };
 
-    if (beatMode && hostBpm.hasValue() && audioProcessor.isScopeBeatOffsetValid())
+    if (beatMode && bpm.hasValue() && beatValid)
     {
-        const double spb = sr * 60.0 / juce::jmax (20.0, *hostBpm); // samples per beat
-        const double offset = audioProcessor.getScopeBeatOffset();  // beats at 'first' sample
-        const int64_t first = snapTotal - N;
+        const double spb = sr * 60.0 / juce::jmax (20.0, *bpm); // samples per beat
+        const double hbStart = beatOff + startAbs / spb;
+        const double hbEnd   = beatOff + (startAbs + nSamples) / spb;
 
-        const double hbFirst = offset + (double) first / spb;
-        const double hbLast = offset + (double) (first + N - 1) / spb;
-
-        for (int k = (int) std::ceil (hbFirst); k <= (int) std::floor (hbLast); ++k)
+        for (int k = (int) std::ceil (hbStart); k <= (int) std::floor (hbEnd); ++k)
         {
-            const double samplePos = ((double) k - offset) * spb; // absolute sample of beat k
-            const int i = (int) (samplePos - (double) first);
-            if (i < 0 || i >= N)
-                continue;
-
-            const float x = r.getX() + (float) i / (float) (N - 1) * r.getWidth();
+            const double samplePos = ((double) k - beatOff) * spb; // absolute sample of beat k
+            const float x = xOf (samplePos);
             const bool isBar = (k % 4) == 0;
 
             g.setColour (juce::Colours::white.withAlpha (isBar ? 0.18f : 0.08f));
@@ -871,27 +1274,290 @@ juce::Rectangle<int> IAMDeafAudioProcessorEditor::scopeArea() const
     return { 280, 124, getWidth() - 300, getHeight() - 234 };
 }
 
+//==============================================================================
+// Scope data pipeline
+//==============================================================================
+void IAMDeafAudioProcessorEditor::updateMirror()
+{
+    const int64_t head = audioProcessor.getScopeTotalWritten();
+    const int L = audioProcessor.getScopeRingLength();
+
+    // Full resync needed when the mirror was never built, the ring length
+    // changed (sample rate), the write head went backwards (prepareToPlay),
+    // or the timer stalled so long that fresh samples would be lost.
+    const bool needResync = ! mirrorValid || L != mirrorRingLen || head < mirrorAbsEnd
+                         || (head - mirrorAbsEnd) > (int64_t) L - 64;
+
+    if (needResync)
+    {
+        const int64_t from = std::max<int64_t> (0, head - L);
+        const int n = (int) (head - from);
+
+        mirrorRingLen = L;
+        mirrorBuf.assign ((size_t) L * 6, 0.0f);
+        spanTmp.assign ((size_t) juce::jmax (n, 1) * 6, 0.0f);
+
+        const int got = (n > 0) ? audioProcessor.readScopeSpan (spanTmp.data(), from, n) : 0;
+
+        for (int ch = 0; ch < 6; ++ch)
+        {
+            const float* src = spanTmp.data() + (size_t) ch * got;
+            float* dst = mirrorBuf.data() + (size_t) ch * L;
+
+            for (int i = 0; i < got; ++i)
+            {
+                const int64_t abs = from + i;
+                dst[(size_t) (((abs % L) + L) % L)] = src[i];
+            }
+        }
+
+        mirrorValidFrom = from;
+        mirrorAbsEnd = head;
+        mirrorValid = (got == n);
+        return;
+    }
+
+    // Incremental copy of just the fresh samples (keeps the lock hold time
+    // in the microsecond range, no matter how wide the display window is).
+    const int64_t newCount64 = head - mirrorAbsEnd;
+    if (newCount64 <= 0)
+        return;
+
+    const int newCount = (int) newCount64;
+    spanTmp.resize ((size_t) newCount * 6);
+
+    const int got = audioProcessor.readScopeSpan (spanTmp.data(), mirrorAbsEnd, newCount);
+    if (got != newCount)
+    {
+        mirrorValid = false;   // desynced - full resync on the next tick
+        return;
+    }
+
+    for (int ch = 0; ch < 6; ++ch)
+    {
+        const float* src = spanTmp.data() + (size_t) ch * got;
+        float* dst = mirrorBuf.data() + (size_t) ch * mirrorRingLen;
+
+        // Copy in at most two chunks, split at the ring wrap.
+        int64_t abs = mirrorAbsEnd;
+        int i = 0;
+        while (i < got)
+        {
+            const int64_t pos = ((abs % mirrorRingLen) + mirrorRingLen) % mirrorRingLen;
+            const int chunk = (int) std::min<int64_t> (got - i, mirrorRingLen - pos);
+            std::memcpy (dst + pos, src + i, (size_t) chunk * sizeof (float));
+            abs += chunk;
+            i += chunk;
+        }
+    }
+
+    mirrorAbsEnd = head;
+    mirrorValidFrom = std::max (mirrorValidFrom, mirrorAbsEnd - mirrorRingLen);
+}
+
+void IAMDeafAudioProcessorEditor::freezeScope()
+{
+    const int64_t head = audioProcessor.getScopeTotalWritten();
+    const int L = audioProcessor.getScopeRingLength();
+
+    frozenLen = (int) juce::jmin<int64_t> ((int64_t) L, head);
+    frozenValidFrom = head - frozenLen;
+    frozenBuf.assign ((size_t) juce::jmax (0, frozenLen) * 6, 0.0f);
+
+    if (frozenLen > 0)
+        audioProcessor.readScopeSpan (frozenBuf.data(), frozenValidFrom, frozenLen);
+
+    // Transport state at freeze time - the frozen grid must not drift.
+    frozenBpm = hostBpm;
+    frozenBeatOffset = audioProcessor.getScopeBeatOffset();
+    frozenBeatValid = audioProcessor.isScopeBeatOffsetValid();
+
+    previewValid = false;
+    previewCacheValid = false;
+
+    // Right-aligned at the newest sample, 1:1 zoom.
+    pausedZoom = 1.0;
+    displayWindow = currentWindowSamples();
+    pausedStart = (double) (frozenValidFrom + frozenLen) - pausedWindowSamples();
+    clampPausedView();
+
+    runPreview();
+}
+
+void IAMDeafAudioProcessorEditor::runPreview()
+{
+    if (!paused || frozenLen <= 0)
+    {
+        previewValid = false;
+        return;
+    }
+
+    const double sr = audioProcessor.getSampleRate();
+
+    // Re-render only when a relevant setting changed.
+    std::array<float, 13> now{};
+    now[0]  = getParamValue (IAMDeafAudioProcessor::thresholdID);
+    now[1]  = getParamValue (IAMDeafAudioProcessor::ratioID);
+    now[2]  = getParamValue (IAMDeafAudioProcessor::attackID);
+    now[3]  = getParamValue (IAMDeafAudioProcessor::releaseID);
+    now[4]  = getParamValue (IAMDeafAudioProcessor::detectionID);
+    now[5]  = getParamValue (IAMDeafAudioProcessor::triggerID);
+    now[6]  = getParamValue (IAMDeafAudioProcessor::filterOnID);
+    now[7]  = getParamValue (IAMDeafAudioProcessor::hpfID);
+    now[8]  = getParamValue (IAMDeafAudioProcessor::lpfID);
+    now[9]  = getParamValue (IAMDeafAudioProcessor::mixID);
+    now[10] = getParamValue (IAMDeafAudioProcessor::outputID);
+    now[11] = getParamValue (IAMDeafAudioProcessor::bypassID);
+    now[12] = audioProcessor.isSidechainActive() ? 1.0f : 0.0f;
+
+    if (previewCacheValid && previewSrCache == sr
+        && std::equal (now.begin(), now.end(), previewParamCache.begin()))
+        return;
+
+    previewOutL.assign  ((size_t) frozenLen, 0.0f);
+    previewOutR.assign  ((size_t) frozenLen, 0.0f);
+    previewTrigL.assign ((size_t) frozenLen, 0.0f);
+    previewTrigR.assign ((size_t) frozenLen, 0.0f);
+    previewGainDb.assign ((size_t) frozenLen, 0.0f);
+
+    // Frozen planes are contiguous: dryL, dryR, outL, outR, scL, scR.
+    const float* dryL = frozenBuf.data();
+    const float* dryR = dryL + frozenLen;
+    const float* scL  = dryL + 4 * (size_t) frozenLen;
+    const float* scR  = dryL + 5 * (size_t) frozenLen;
+
+    // The engine state restarts from silence at the ring's beginning (~4 s
+    // back); only the leftmost attack/release-length stretch can differ from
+    // what the live processor had at that moment.
+    DuckingEngine eng;
+    eng.reset();
+    eng.sampleRate      = sr;
+    eng.thresholdDb     = now[0];
+    eng.ratio           = IAMDeafAudioProcessor::ratioFromParam (now[1]);
+    eng.attackMs        = now[2];
+    eng.releaseMs       = now[3];
+    eng.useRms          = now[4] >= 0.5f;
+    eng.internalTrigger = now[5] >= 0.5f;
+    eng.filterOn        = now[6] >= 0.5f;
+    eng.hpfHz           = now[7];
+    eng.lpfHz           = now[8];
+    eng.mix             = now[9] * 0.01f;
+    eng.outputDb        = now[10];
+    eng.bypass          = now[11] >= 0.5f;
+    eng.scAvailable     = now[12] >= 0.5f;
+
+    eng.processSpan (dryL, dryR, scL, scR, frozenLen,
+                     previewOutL.data(), previewOutR.data(),
+                     previewTrigL.data(), previewTrigR.data(),
+                     previewGainDb.data());
+
+    previewParamCache = now;
+    previewSrCache = sr;
+    previewCacheValid = true;
+    previewValid = true;
+}
+
+double IAMDeafAudioProcessorEditor::pausedWindowSamples() const
+{
+    const double base = (double) juce::jmax (64, displayWindow);
+    const double maxN = (double) juce::jmax (64, frozenLen);
+    return juce::jlimit (64.0, maxN, base / pausedZoom);
+}
+
+void IAMDeafAudioProcessorEditor::clampPausedView()
+{
+    const double n = pausedWindowSamples();
+    const double lo = (double) frozenValidFrom;
+    const double hi = (double) (frozenValidFrom + frozenLen) - n;
+    pausedStart = (hi > lo) ? juce::jlimit (lo, hi, pausedStart) : lo;
+}
+
+//==============================================================================
+// Mouse: live wheel zoom on the parameter; paused wheel zoom is cursor
+// anchored on the frozen view, dragging pans.
+//==============================================================================
 void IAMDeafAudioProcessorEditor::mouseWheelMove (const juce::MouseEvent& e, const juce::MouseWheelDetails& wheel)
 {
     if (!scopeArea().contains (e.getPosition()))
         return;
 
+    const double fine = e.mods.isShiftDown() ? 0.3 : 1.0;
+
+    if (paused)
+    {
+        // Cursor-anchored zoom into the frozen data.
+        const double n0 = pausedWindowSamples();
+        const double fx = juce::jlimit (0.0, 1.0,
+            (double) (e.getPosition().getX() - scopeArea().getX()) / (double) scopeArea().getWidth());
+        const double cursorAbs = pausedStart + fx * n0;
+
+        const double factor = 1.0 + (wheel.deltaY > 0.0 ? 0.15 : -0.15) * fine;
+        pausedZoom = juce::jlimit (1.0, 64.0, pausedZoom * factor);
+
+        const double n1 = pausedWindowSamples();
+        pausedStart = cursorAbs - fx * n1;
+        clampPausedView();
+        repaint();
+        return;
+    }
+
     if (auto* p = dynamic_cast<juce::AudioParameterFloat*> (apvts.getParameter (IAMDeafAudioProcessor::scopeZoomID)))
     {
         // JUCE convention: positive deltaY = increase = zoom in.
-        const float step = (wheel.deltaY > 0.0f ? 0.15f : -0.15f)
-                         * (e.mods.isShiftDown() ? 0.3f : 1.0f);
+        const float step = (wheel.deltaY > 0.0f ? 0.15f : -0.15f) * (float) fine;
         const float newZoom = juce::jlimit (0.25f, 4.0f, p->get() * (1.0f + step));
         p->setValueNotifyingHost (p->getNormalisableRange().convertTo0to1 (newZoom));
     }
 }
 
-void IAMDeafAudioProcessorEditor::mouseDoubleClick (const juce::MouseEvent& e)
+void IAMDeafAudioProcessorEditor::mouseDown (const juce::MouseEvent& e)
 {
-    if (scopeArea().contains (e.getPosition()))
-        setParam (IAMDeafAudioProcessor::scopeZoomID, 1.0f);
+    if (paused && scopeArea().contains (e.getPosition()))
+    {
+        scopeDragging = true;
+        lastDragX = e.getPosition().getX();
+    }
 }
 
+void IAMDeafAudioProcessorEditor::mouseDrag (const juce::MouseEvent& e)
+{
+    if (!scopeDragging || !paused)
+        return;
+
+    const int dx = e.getPosition().getX() - lastDragX;
+    lastDragX = e.getPosition().getX();
+
+    // Grab the waveform: dragging right moves the view back in time.
+    pausedStart -= (double) dx / (double) scopeArea().getWidth() * pausedWindowSamples();
+    clampPausedView();
+    repaint();
+}
+
+void IAMDeafAudioProcessorEditor::mouseUp (const juce::MouseEvent&)
+{
+    scopeDragging = false;
+}
+
+void IAMDeafAudioProcessorEditor::mouseDoubleClick (const juce::MouseEvent& e)
+{
+    if (!scopeArea().contains (e.getPosition()))
+        return;
+
+    if (paused)
+    {
+        pausedZoom = 1.0;
+        pausedStart = (double) (frozenValidFrom + frozenLen) - pausedWindowSamples();
+        clampPausedView();
+    }
+    else
+    {
+        setParam (IAMDeafAudioProcessor::scopeZoomID, 1.0f);
+    }
+
+    repaint();
+}
+
+//==============================================================================
 void IAMDeafAudioProcessorEditor::timerCallback()
 {
     // Host transport (for the beat grid).
@@ -905,31 +1571,41 @@ void IAMDeafAudioProcessorEditor::timerCallback()
             hostPlaying = info->getIsPlaying();
         }
 
+    // Frame dt for the timebase follower.
+    const int64_t nowNs = std::chrono::duration_cast<std::chrono::nanoseconds>
+        (std::chrono::steady_clock::now ().time_since_epoch ()).count ();
+    double dt = 0.016;
+    if (lastTickNs != 0)
+        dt = juce::jlimit (0.001, 0.1, (double) (nowNs - lastTickNs) * 1e-9);
+    lastTickNs = nowNs;
+
     if (!paused)
     {
+        updateMirror();
         displayWindow = currentWindowSamples();
-        scopeBuf.assign ((size_t) displayWindow * 4, 0.0f);
-        snapshotTotal = audioProcessor.readScopeData (scopeBuf.data(), displayWindow);
 
-        // Summed traces
-        sumBuf.assign ((size_t) displayWindow, 0.0f);
-        scSumBuf.assign ((size_t) displayWindow, 0.0f);
-        for (int i = 0; i < displayWindow; ++i)
+        // Smoothed timebase: the display head follows the audio write head
+        // with a ~25 ms time constant, so the waveform glides instead of
+        // stepping in audio-block increments. Snap on big jumps (first frame,
+        // sample-rate change, long stalls).
+        const double head = (double) audioProcessor.getScopeTotalWritten();
+        const double alpha = 1.0 - std::exp (-dt / 0.025);
+
+        if (!dispInit || std::abs (head - dispTotal) > 16384.0)
         {
-            sumBuf[(size_t) i] = 0.5f * (scopeBuf[(size_t) i]
-                                       + scopeBuf[(size_t) i + displayWindow]);
-            scSumBuf[(size_t) i] = 0.5f * (scopeBuf[(size_t) i + 2 * displayWindow]
-                                         + scopeBuf[(size_t) i + 3 * displayWindow]);
+            dispTotal = head;
+            dispInit = true;
         }
-
-        // Auto-scale: find the peak over all four channels of the window,
-        // smooth the scale factor.
-        float peak = 0.0f;
-        for (int i = 0; i < displayWindow * 4; ++i)
-            peak = juce::jmax (peak, std::abs (scopeBuf[(size_t) i]));
-
-        const float targetScale = (peak > 0.005f) ? (1.0f / peak) : 1.0f;
-        autoScale += (targetScale - autoScale) * 0.08f;
+        else
+        {
+            dispTotal += (head - dispTotal) * alpha;
+        }
+    }
+    else
+    {
+        displayWindow = currentWindowSamples();
+        runPreview();
+        clampPausedView();
     }
 
     // Keep the window combo in sync with the parameter (host-side changes).
