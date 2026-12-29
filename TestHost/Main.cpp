@@ -503,7 +503,8 @@ namespace
 
         const juce::StringArray expected
             { "Threshold", "Ratio", "Attack", "Release", "Detection", "Trigger",
-              "Filter On", "SC HPF", "SC LPF", "Mix", "Output", "Bypass" };
+              "Filter On", "SC HPF", "SC LPF", "Mix", "Output", "Bypass",
+              "Scope Grid", "Scope Amp Scale", "Scope Window", "Scope Zoom" };
 
         for (const auto& name : expected)
             check (findParam (inst, name) != nullptr, name + " is exposed to the host");

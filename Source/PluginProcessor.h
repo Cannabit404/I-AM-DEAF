@@ -1,8 +1,8 @@
 #pragma once
 
 #include <juce_audio_processors/juce_audio_processors.h>
-#include <array>
 #include <atomic>
+#include <vector>
 
 class IAMDeafAudioProcessor : public juce::AudioProcessor
 {
@@ -64,17 +64,35 @@ public:
     static constexpr auto trMainRID   = "trMainR";
     static constexpr auto trSideLID   = "trSideL";
     static constexpr auto trSideRID   = "trSideR";
+    static constexpr auto scopeGridID = "scopeGrid";    // 0 = Beats, 1 = ms ruler
+    static constexpr auto scopeAmpID  = "scopeAmp";     // 0 = Auto, 1 = dBFS
+    static constexpr auto scopeWinID  = "scopeWindow";  // time-window preset index
+    static constexpr auto scopeZoomID = "scopeZoom";    // 0.25 .. 4.0
 
     juce::AudioProcessorValueTreeState apvts;
 
     //==============================================================================
     // Oscilloscope + gain-reduction data for the editor (visual only, not audio-critical)
-    static constexpr int scopeLength = 8192;
 
-    // Reads a snapshot of the scope ring buffers in chronological order
-    // (oldest sample first). out: 4 blocks of scopeLength floats,
-    // laid out as [mainL, mainR, scL, scR].
-    void readScopeData (float* out) const;
+    // The ring buffers hold about scopeSeconds of audio at the current rate.
+    static constexpr double scopeSeconds = 4.0;
+
+    int getScopeRingLength() const { return scopeRingLength; }
+
+    // Copies the most recent windowSamples samples of all four channels in
+    // chronological order (oldest first) into out (4 blocks of windowSamples
+    // floats laid out as [mainL, mainR, scL, scR]). Returns the total number
+    // of samples written to the rings at the moment of the snapshot, so the
+    // caller can map display indices to absolute sample positions.
+    int64_t readScopeData (float* out, int windowSamples) const;
+
+    // Beat-grid sync: the host's PPQ position at absolute ring sample S equals
+    // getScopeBeatOffset() + S / samplesPerBeat. Captured on the audio thread
+    // from the host playhead; meaningful only while the flag is set.
+    double getScopeBeatOffset() const   { return scopeBeatOffset.load(); }
+    bool isScopeBeatOffsetValid() const { return scopeBeatOffsetValid.load(); }
+    int64_t getScopeTotalWritten() const { return scopeTotalWritten.load(); }
+
     float getGainReductionDb() const { return grDb.load(); }
     bool isSidechainActive() const { return scActive.load(); }
 
@@ -95,10 +113,14 @@ private:
     float env[2] = { 0.0f, 0.0f };
     float prevMainX[2] = { 0.0f, 0.0f }; // only used for internal trigger (not filtered)
 
-    // Scope ring buffers: 0 = mainL, 1 = mainR, 2 = scL, 3 = scR
+    // Scope ring buffers: 0 = mainL, 1 = mainR, 2 = scL, 3 = scR (flat: 4 x ringLength)
     mutable juce::SpinLock scopeLock;
-    std::array<std::array<float, scopeLength>, 4> scopeData = {};
+    std::vector<float> scopeData;
+    int scopeRingLength = 8192;
     int scopeWritePos = 0;
+    std::atomic<int64_t> scopeTotalWritten { 0 };
+    std::atomic<double> scopeBeatOffset { 0.0 };
+    std::atomic<bool> scopeBeatOffsetValid { false };
 
     std::atomic<float> grDb { 0.0f };
     std::atomic<bool> scActive { false };

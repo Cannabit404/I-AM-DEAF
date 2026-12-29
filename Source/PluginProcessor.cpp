@@ -84,6 +84,18 @@ IAMDeafAudioProcessor::IAMDeafAudioProcessor()
                      juce::ParameterID { trSideLID, 1 }, "Trace Sidechain L", true),
                  std::make_unique<juce::AudioParameterBool> (
                      juce::ParameterID { trSideRID, 1 }, "Trace Sidechain R", true),
+                 std::make_unique<juce::AudioParameterFloat> (
+                     juce::ParameterID { scopeGridID, 1 }, "Scope Grid",
+                     juce::NormalisableRange<float> (0.0f, 1.0f, 1.0f), 0.0f),
+                 std::make_unique<juce::AudioParameterFloat> (
+                     juce::ParameterID { scopeAmpID, 1 }, "Scope Amp Scale",
+                     juce::NormalisableRange<float> (0.0f, 1.0f, 1.0f), 0.0f),
+                 std::make_unique<juce::AudioParameterFloat> (
+                     juce::ParameterID { scopeWinID, 1 }, "Scope Window",
+                     juce::NormalisableRange<float> (0.0f, 8.0f, 1.0f), 1.0f),
+                 std::make_unique<juce::AudioParameterFloat> (
+                     juce::ParameterID { scopeZoomID, 1 }, "Scope Zoom",
+                     juce::NormalisableRange<float> (0.25f, 4.0f, 0.01f, 0.5f), 1.0f),
              })
 {
 }
@@ -112,6 +124,19 @@ void IAMDeafAudioProcessor::prepareToPlay (double newSampleRate, int)
     env[0] = env[1] = 0.0f;
     prevMainX[0] = prevMainX[1] = 0.0f;
     grDb.store (0.0f);
+
+    // (Re)allocate the scope rings for the new sample rate. Audio is stopped
+    // here, but the editor may still read - take the lock.
+    {
+        const juce::SpinLock::ScopedLockType lock (scopeLock);
+        scopeRingLength = juce::jmax (8192, (int) (scopeSeconds * newSampleRate));
+        scopeData.assign ((size_t) scopeRingLength * 4, 0.0f);
+        scopeWritePos = 0;
+    }
+
+    scopeTotalWritten.store (0);
+    scopeBeatOffset.store (0.0);
+    scopeBeatOffsetValid.store (false);
 }
 
 void IAMDeafAudioProcessor::releaseResources() {}
@@ -155,18 +180,54 @@ juce::String IAMDeafAudioProcessor::ratioText (float v)
     return "1 : " + juce::String (r, 1);
 }
 
-void IAMDeafAudioProcessor::readScopeData (float* out) const
+int64_t IAMDeafAudioProcessor::readScopeData (float* out, int windowSamples) const
 {
     const juce::SpinLock::ScopedLockType lock (scopeLock);
+
+    const int L = scopeRingLength;
+    const int n = juce::jlimit (1, L, windowSamples);
+    const int64_t total = scopeTotalWritten.load();
+
+    // Ring position of the oldest wanted sample (chronological, oldest first).
+    int start = scopeWritePos - n;
+    while (start < 0)
+        start += L;
+
     for (int ch = 0; ch < 4; ++ch)
-        for (int i = 0; i < scopeLength; ++i)
-            out[ch * scopeLength + i] = scopeData[ch][(scopeWritePos + i) % scopeLength];
+    {
+        const float* src = scopeData.data() + (size_t) ch * L;
+        float* dst = out + (size_t) ch * n;
+
+        for (int i = 0; i < n; ++i)
+        {
+            const int pos = start + i;
+            dst[i] = src[pos >= L ? pos - L : pos];
+        }
+    }
+
+    return total;
 }
 
 //==============================================================================
 void IAMDeafAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::MidiBuffer&)
 {
     juce::ScopedNoDenormals noDenormals;
+
+    // Beat-grid sync: capture the host transport position at block start, on
+    // the audio thread, so editor and audio share one consistent clock.
+    if (auto* ph = getPlayHead())
+        if (auto info = ph->getPosition())
+        {
+            const auto ppq = info->getPpqPosition();
+            const auto bpm = info->getBpm();
+
+            if (ppq.hasValue() && bpm.hasValue() && *bpm > 1.0)
+            {
+                const double samplesPerBeat = sampleRate * 60.0 / *bpm;
+                scopeBeatOffset.store (*ppq - (double) scopeTotalWritten.load() / samplesPerBeat);
+                scopeBeatOffsetValid.store (true);
+            }
+        }
 
     // getBusBuffer returns an AudioBuffer view BY VALUE (it references the host's
     // memory), so hold it as a value, not a pointer.
@@ -313,35 +374,19 @@ void IAMDeafAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce
 
         const float* outL = mainOut.getReadPointer (0);
         const float* outR = mainOut.getReadPointer (1);
-        auto& mL = scopeData[0];
-        auto& mR = scopeData[1];
+        const int L = scopeRingLength;
 
-        if (hasSc)
+        for (int i = 0; i < numSamples; ++i)
         {
-            auto& scL = scopeData[2];
-            auto& scR = scopeData[3];
-            for (int i = 0; i < numSamples; ++i)
-            {
-                const int pos = (scopeWritePos + i) % scopeLength;
-                mL[pos] = outL[i];
-                mR[pos] = outR[i];
-                scL[pos] = triggerL ? triggerL[i] : 0.0f; // note: post-filter SC for display would also work
-                scR[pos] = triggerR ? triggerR[i] : 0.0f;
-            }
-        }
-        else
-        {
-            for (int i = 0; i < numSamples; ++i)
-            {
-                const int pos = (scopeWritePos + i) % scopeLength;
-                mL[pos] = outL[i];
-                mR[pos] = outR[i];
-                scopeData[2][pos] = 0.0f;
-                scopeData[3][pos] = 0.0f;
-            }
+            const int pos = (scopeWritePos + i) % L;
+            scopeData[(size_t) pos]         = outL[i];
+            scopeData[(size_t) L + pos]     = outR[i];
+            scopeData[(size_t) 2 * L + pos] = hasSc ? triggerL[i] : 0.0f;
+            scopeData[(size_t) 3 * L + pos] = hasSc ? triggerR[i] : 0.0f;
         }
 
-        scopeWritePos = (scopeWritePos + numSamples) % scopeLength;
+        scopeWritePos = (scopeWritePos + numSamples) % L;
+        scopeTotalWritten.fetch_add (numSamples, std::memory_order_relaxed);
     }
 }
 

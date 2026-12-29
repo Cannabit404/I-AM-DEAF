@@ -70,6 +70,31 @@ namespace
         { "Pumping",         -36.0f, 200.0f,   1.0f, 400.0f, 100.0f,  0.0f },
         { "Limiter",         -42.0f, 999.0f,   2.0f,  80.0f, 100.0f,  2.0f }, // 1:inf
     };
+
+    //========================================================================
+    // Scope time-window presets. Beat-based presets (beats > 0) are sized
+    // from the host tempo; ms-based presets are fixed.
+    struct WindowPreset
+    {
+        juce::String name;
+        double beats; // > 0: beat-based window
+        double ms;    // used when beats == 0
+    };
+
+    const WindowPreset windowPresets[] =
+    {
+        { "0.5 beat",       0.5,   0 },
+        { "1 beat",         1.0,   0 },
+        { "2 beats",        2.0,   0 },
+        { "4 beats",        4.0,   0 },
+        { "8 beats",        8.0,   0 },
+        { "50 ms",          0.0,  50 },
+        { "100 ms",         0.0, 100 },
+        { "250 ms",         0.0, 250 },
+        { "500 ms",         0.0, 500 },
+    };
+
+    constexpr int numWindowPresets = (int) (sizeof (windowPresets) / sizeof (windowPresets[0]));
 } // namespace
 
 //==============================================================================
@@ -273,7 +298,7 @@ IAMDeafAudioProcessorEditor::IAMDeafAudioProcessorEditor (IAMDeafAudioProcessor&
     : juce::AudioProcessorEditor (p),
       audioProcessor (p),
       apvts (p.apvts),
-      scopeScale (1.0f),
+      autoScale (1.0f),
       grSmoothed (0.0f),
       knobThreshold (apvts, IAMDeafAudioProcessor::thresholdID, "Threshold", -24.0f,
                      [](float v) { return juce::String (v, 1) + " dB"; }),
@@ -295,15 +320,22 @@ IAMDeafAudioProcessorEditor::IAMDeafAudioProcessorEditor (IAMDeafAudioProcessor&
       sourceToggle (apvts, IAMDeafAudioProcessor::sourceID, "Main", "Sidechain"),
       detectionToggle (apvts, IAMDeafAudioProcessor::detectionID, "Peak", "RMS"),
       triggerToggle (apvts, IAMDeafAudioProcessor::triggerID, "Sidechain", "Internal"),
+      gridToggle (apvts, IAMDeafAudioProcessor::scopeGridID, "Beats", "ms"),
+      ampScaleToggle (apvts, IAMDeafAudioProcessor::scopeAmpID, "Auto", "dB"),
       presetsBtn ("Presets"),
+      pauseBtn ("Pause"),
       scStatusLabel()
 {
     setSize (820, 600);
-    setResizable (false, false);
+    setResizable (true, true);
+    setResizeLimits (820, 600, 1600, 1100);
     setLookAndFeel (&deafLookAndFeel);
 
-    scopeBuf.resize ((size_t) IAMDeafAudioProcessor::scopeLength * 4);
-    sumBuf.resize (IAMDeafAudioProcessor::scopeLength);
+    // The timer replaces these with properly sized buffers on its first tick.
+    displayWindow = 8192;
+    scopeBuf.assign ((size_t) displayWindow * 4, 0.0f);
+    sumBuf.assign ((size_t) displayWindow, 0.0f);
+    scSumBuf.assign ((size_t) displayWindow, 0.0f);
 
     // ---- Left column ----
     addAndMakeVisible (knobThreshold);
@@ -350,6 +382,25 @@ IAMDeafAudioProcessorEditor::IAMDeafAudioProcessorEditor (IAMDeafAudioProcessor&
     addAndMakeVisible (scStatusLabel);
     scStatusLabel.setJustificationType (juce::Justification::centred);
     scStatusLabel.setFont (juce::Font (juce::FontOptions (12.0f)));
+
+    addAndMakeVisible (gridToggle);
+    addAndMakeVisible (ampScaleToggle);
+    addAndMakeVisible (pauseBtn);
+    addAndMakeVisible (windowCombo);
+
+    pauseBtn.setClickingTogglesState (true);
+    pauseBtn.onClick = [this] { paused = pauseBtn.getToggleState(); };
+
+    for (int i = 0; i < numWindowPresets; ++i)
+        windowCombo.addItem (windowPresets[i].name, i);
+
+    windowCombo.setSelectedItemIndex (windowPresetIndex());
+    windowCombo.onChange = [this]
+    {
+        const int idx = windowCombo.getSelectedItemIndex();
+        if (idx >= 0)
+            setParam (IAMDeafAudioProcessor::scopeWinID, (float) idx);
+    };
 
     presetsBtn.onClick = [this]
     {
@@ -435,7 +486,9 @@ void IAMDeafAudioProcessorEditor::updateViewControls()
 
 void IAMDeafAudioProcessorEditor::resized()
 {
-    // ---- Left column ----
+    const int W = getWidth(), H = getHeight();
+
+    // ---- Left column (top-anchored knobs; GR meter bottom-anchored) ----
     knobThreshold.setBounds (20,   44, 105, 88);
     knobRatio.setBounds     (135,  44, 105, 88);
 
@@ -456,15 +509,20 @@ void IAMDeafAudioProcessorEditor::resized()
 
     // ---- Right side ----
     viewToggle.setBounds   (280, 20, 200, 30);
-    sourceToggle.setBounds (500, 20, 200, 30);
+    sourceToggle.setBounds (500, 20, juce::jmin (200, W - 520), 30);
 
     splitBtn.setBounds   (280, 60, 110, 28);
     bypassBtn.setBounds  (400, 60, 110, 28);
     presetsBtn.setBounds (530, 60, 130, 28);
 
-    // Scope area is used by paint()/drawScope(); keep in sync there.
-    // Trace toggles:
-    const int traceY = 510, traceH = 28, traceW = 81, gap = 6;
+    // Scope toolbar
+    gridToggle.setBounds    (280,  92, 120, 24);
+    ampScaleToggle.setBounds (408, 92, 120, 24);
+    windowCombo.setBounds   (536,  92, 110, 24);
+    pauseBtn.setBounds      (654,  92,  70, 24);
+
+    // Trace toggles + status anchored to the bottom.
+    const int traceY = H - 90, traceH = 28, traceW = 81, gap = 6;
     trMainSumBtn.setBounds (280 + (traceW + gap) * 0, traceY, traceW, traceH);
     trSideSumBtn.setBounds (280 + (traceW + gap) * 1, traceY, traceW, traceH);
     trMainLBtn.setBounds   (280 + (traceW + gap) * 2, traceY, traceW, traceH);
@@ -472,17 +530,19 @@ void IAMDeafAudioProcessorEditor::resized()
     trSideLBtn.setBounds   (280 + (traceW + gap) * 4, traceY, traceW, traceH);
     trSideRBtn.setBounds   (280 + (traceW + gap) * 5, traceY, traceW, traceH);
 
-    scStatusLabel.setBounds (280, 546, 520, 22);
+    scStatusLabel.setBounds (280, H - 54, W - 310, 22);
 }
 
 void IAMDeafAudioProcessorEditor::paint (juce::Graphics& g)
 {
+    const int W = getWidth(), H = getHeight();
+
     g.fillAll (windowBg);
 
     // Panels
     g.setColour (panelBg);
-    g.fillRoundedRectangle (10.0f, 10.0f, 240.0f, 580.0f, 10.0f);
-    g.fillRoundedRectangle (260.0f, 10.0f, 550.0f, 580.0f, 10.0f);
+    g.fillRoundedRectangle (10.0f, 10.0f, 240.0f, (float) H - 20.0f, 10.0f);
+    g.fillRoundedRectangle (260.0f, 10.0f, (float) W - 270.0f, (float) H - 20.0f, 10.0f);
 
     // Title
     g.setColour (juce::Colours::white);
@@ -494,10 +554,10 @@ void IAMDeafAudioProcessorEditor::paint (juce::Graphics& g)
     g.setFont (juce::Font (juce::FontOptions (11.0f)));
     g.drawText ("View",   280, 6, 60, 12, juce::Justification::left);
     g.drawText ("Source", 500, 6, 60, 12, juce::Justification::left);
-    g.drawText ("Traces (Multi view)", 280, 496, 200, 12, juce::Justification::left);
+    g.drawText ("Traces (Multi view)", 280, H - 104, 200, 12, juce::Justification::left);
 
-    drawGainMeter (g, { 20, 538, 220, 24 });
-    drawScope (g, { 280, 100, 520, 400 });
+    drawGainMeter (g, { 20, H - 62, 220, 24 });
+    drawScope (g, scopeArea ());
 }
 
 void IAMDeafAudioProcessorEditor::drawGainMeter (juce::Graphics& g, juce::Rectangle<int> area)
@@ -536,52 +596,70 @@ void IAMDeafAudioProcessorEditor::drawScope (juce::Graphics& g, juce::Rectangle<
 {
     auto r = area.toFloat();
 
-    // Background + grid, clipped to the scope area
+    // Background, clipped to the scope area
     g.saveState();
     g.reduceClipRegion (area);
 
     g.setColour (juce::Colour (0xFF0A0A0C));
     g.fillRoundedRectangle (r, 8.0f);
 
-    g.setColour (juce::Colours::white.withAlpha (0.05f));
-    for (int i = 1; i < 4; ++i)
-        g.drawHorizontalLine ((int) (r.getY() + r.getHeight() * i / 4.0f), r.getX(), r.getRight());
-    for (int i = 1; i < 6; ++i)
-        g.drawVerticalLine ((int) (r.getX() + r.getWidth() * i / 6.0f), r.getY(), r.getBottom());
+    const int N = juce::jmax (1, displayWindow);
+    const float* data = scopeBuf.data();
+    const bool dBMode = getParamValue (IAMDeafAudioProcessor::scopeAmpID) >= 0.5f;
 
+    // Time grid (beat lines or ms ruler)
+    drawScopeGrid (g, area, N, snapshotTotal);
+
+    // Faint horizontal reference lines in Auto amp mode
+    if (!dBMode)
+    {
+        g.setColour (juce::Colours::white.withAlpha (0.05f));
+        for (int i = 1; i < 4; ++i)
+            g.drawHorizontalLine ((int) (r.getY() + r.getHeight() * i / 4.0f), r.getX(), r.getRight());
+    }
+
+    // ---- Read view state ----
+    const int view   = (getParamValue (IAMDeafAudioProcessor::viewID)   >= 0.5f) ? 1 : 0;
+    const int source = (getParamValue (IAMDeafAudioProcessor::sourceID) >= 0.5f) ? 1 : 0;
+    const bool split = splitBtn.getToggleState();
+
+    // dBFS amplitude grid
+    if (dBMode)
+    {
+        g.setFont (juce::Font (juce::FontOptions (10.0f)));
+        for (const float db : { 0.0f, -6.0f, -12.0f, -18.0f, -24.0f, -30.0f })
+        {
+            const float dy = std::pow (10.0f, db * 0.05f) * r.getHeight() * 0.42f;
+            if (dy < 3.0f)
+                continue;
+
+            g.setColour (juce::Colours::white.withAlpha (db == 0.0f ? 0.12f : 0.07f));
+            g.drawHorizontalLine ((int) (r.getCentreY() - dy), r.getX(), r.getRight());
+            g.drawHorizontalLine ((int) (r.getCentreY() + dy), r.getX(), r.getRight());
+
+            if (db != 0.0f)
+            {
+                g.setColour (juce::Colours::white.withAlpha (0.35f));
+                g.drawText (juce::String ((int) db) + " dB",
+                            (int) (r.getRight() - 46), (int) (r.getCentreY() - dy - 13), 42, 11,
+                            juce::Justification::right);
+            }
+        }
+    }
+
+    // Centre line
     g.setColour (juce::Colours::white.withAlpha (0.15f));
     g.drawHorizontalLine ((int) r.getCentreY(), r.getX(), r.getRight());
 
-    // ---- Read view state ----
-    auto getF = [this] (const juce::String& id) -> float
-    {
-        if (auto* p = dynamic_cast<juce::AudioParameterFloat*> (apvts.getParameter (id)))
-            return p->get();
-        return 0.0f;
-    };
-
-    const int view   = (getF (IAMDeafAudioProcessor::viewID)   >= 0.5f) ? 1 : 0;
-    const int source = (getF (IAMDeafAudioProcessor::sourceID) >= 0.5f) ? 1 : 0;
-    const bool split = splitBtn.getToggleState();
-
-    const float* data = scopeBuf.data();
-    constexpr int L = IAMDeafAudioProcessor::scopeLength;
-
-    // Sidechain sum (recomputed per frame; only needed for summed SC traces)
-    static std::vector<float> scSum;
-    scSum.assign (L, 0.0f);
-    for (int i = 0; i < L; ++i)
-        scSum[(size_t) i] = 0.5f * (data[i + 2 * L] + data[i + 3 * L]);
-
-    const float yScale = scopeScale * r.getHeight() * 0.42f;
+    const float yScale = (dBMode ? 1.0f : autoScale) * r.getHeight() * 0.42f;
     const float halfH  = r.getHeight() * 0.24f;
 
     auto drawTrace = [&] (const float* buf, juce::Colour colour, float yOff)
     {
         juce::Path path;
-        for (int i = 0; i < L; ++i)
+        for (int i = 0; i < N; ++i)
         {
-            const float x = r.getX() + (float) i / (float) (L - 1) * r.getWidth();
+            const float x = r.getX() + (float) i / (float) (N - 1) * r.getWidth();
             const float y = r.getCentreY() + yOff + buf[i] * yScale;
             if (i == 0) path.startNewSubPath (x, y);
             else        path.lineTo (x, y);
@@ -598,29 +676,57 @@ void IAMDeafAudioProcessorEditor::drawScope (juce::Graphics& g, juce::Rectangle<
                 drawTrace (sumBuf.data(), accentBlue, 0.0f);
             else
             {
-                drawTrace (data,             accentBlue,   -halfH); // Main L
-                drawTrace (data + L,         accentBlueLt,  halfH); // Main R
+                drawTrace (data,           accentBlue,   -halfH); // Main L
+                drawTrace (data + N,       accentBlueLt,  halfH); // Main R
             }
         }
         else // Sidechain
         {
             if (!split)
-                drawTrace (scSum.data(), accentGreen, 0.0f);
+                drawTrace (scSumBuf.data(), accentGreen, 0.0f);
             else
             {
-                drawTrace (data + 2 * L, accentGreen,   -halfH); // SC L
-                drawTrace (data + 3 * L, accentGreenLt,  halfH); // SC R
+                drawTrace (data + 2 * N, accentGreen,   -halfH); // SC L
+                drawTrace (data + 3 * N, accentGreenLt,  halfH); // SC R
             }
         }
     }
     else // ---- Multi view: overlay enabled traces ----
     {
-        if (trMainSumBtn.getToggleState()) drawTrace (sumBuf.data(), accentBlue,    0.0f);
-        if (trSideSumBtn.getToggleState()) drawTrace (scSum.data(),  accentGreen,   0.0f);
-        if (trMainLBtn.getToggleState())   drawTrace (data,          accentBlue,    0.0f);
-        if (trMainRBtn.getToggleState())   drawTrace (data + L,      accentBlueLt,  0.0f);
-        if (trSideLBtn.getToggleState())   drawTrace (data + 2 * L,  accentGreen,   0.0f);
-        if (trSideRBtn.getToggleState())   drawTrace (data + 3 * L,  accentGreenLt, 0.0f);
+        if (trMainSumBtn.getToggleState()) drawTrace (sumBuf.data(),   accentBlue,    0.0f);
+        if (trSideSumBtn.getToggleState()) drawTrace (scSumBuf.data(), accentGreen,   0.0f);
+        if (trMainLBtn.getToggleState())   drawTrace (data,            accentBlue,    0.0f);
+        if (trMainRBtn.getToggleState())   drawTrace (data + N,        accentBlueLt,  0.0f);
+        if (trSideLBtn.getToggleState())   drawTrace (data + 2 * N,    accentGreen,   0.0f);
+        if (trSideRBtn.getToggleState())   drawTrace (data + 3 * N,    accentGreenLt, 0.0f);
+    }
+
+    // ---- Corner readouts ----
+    g.setFont (juce::Font (juce::FontOptions (10.5f)));
+
+    // Time-window info (top right)
+    const int winIdx = windowPresetIndex();
+    const double zoom = juce::jlimit (0.25, 4.0, (double) getParamValue (IAMDeafAudioProcessor::scopeZoomID));
+    const double secs = windowPresetSeconds (winIdx) / zoom;
+    g.setColour (juce::Colours::white.withAlpha (0.4f));
+    g.drawText (windowPresets[winIdx].name + "  -  " + juce::String (secs, 2) + " s  -  "
+                 + juce::String (zoom, 1) + "x",
+                (int) (r.getX() + 8), (int) (r.getY() + 5), 280, 13, juce::Justification::left);
+
+    // Auto-scale readout (bottom left, Auto mode only)
+    if (!dBMode)
+    {
+        const float peakDb = (autoScale > 0.0001f) ? -20.0f * std::log10 (autoScale) : 60.0f;
+        g.setColour (juce::Colours::white.withAlpha (0.4f));
+        g.drawText ("Auto  FS ~ " + juce::String (peakDb, 1) + " dBFS",
+                    (int) (r.getX() + 8), (int) (r.getBottom() - 18), 200, 13, juce::Justification::left);
+    }
+
+    if (paused)
+    {
+        g.setColour (juce::Colour (0xFFFFB300));
+        g.setFont (juce::Font (juce::FontOptions (12.0f, juce::Font::bold)));
+        g.drawText ("PAUSED", (int) (r.getRight() - 80), (int) (r.getY() + 5), 72, 15, juce::Justification::right);
     }
 
     // Hint when the sidechain is silent / not connected
@@ -637,26 +743,200 @@ void IAMDeafAudioProcessorEditor::drawScope (juce::Graphics& g, juce::Rectangle<
     g.restoreState();
 }
 
+//==============================================================================
+void IAMDeafAudioProcessorEditor::drawScopeGrid (juce::Graphics& g, const juce::Rectangle<int> area,
+                                                 int N, int64_t snapTotal) const
+{
+    auto r = area.toFloat();
+    const bool beatMode = getParamValue (IAMDeafAudioProcessor::scopeGridID) < 0.5f;
+    const double sr = audioProcessor.getSampleRate();
+
+    // Millisecond ruler: lines at a "nice" interval, counted back from the
+    // right edge (the newest sample).
+    auto drawMsRuler = [&] ()
+    {
+        double intervalMs = (double) N / 6.0 / sr * 1000.0;
+        const double mag = std::pow (10.0, std::floor (std::log10 (juce::jmax (0.1, intervalMs))));
+        const double norm = intervalMs / mag;
+        intervalMs = (norm < 1.5 ? 1.0 : (norm < 3.5 ? 2.0 : (norm < 7.5 ? 5.0 : 10.0))) * mag;
+
+        const int64_t interval = juce::jmax<int64_t> (1, (int64_t) (intervalMs * sr / 1000.0));
+        const int64_t first = snapTotal - N;
+        const int64_t last = snapTotal - 1;
+
+        int64_t s = ((first + interval - 1) / interval) * interval; // first multiple >= first
+
+        g.setFont (juce::Font (juce::FontOptions (10.0f)));
+        for (; s <= last; s += interval)
+        {
+            const int i = (int) (s - first);
+            const float x = r.getX() + (float) i / (float) (N - 1) * r.getWidth();
+
+            g.setColour (juce::Colours::white.withAlpha (0.08f));
+            g.drawVerticalLine ((int) x, r.getY(), r.getBottom());
+
+            const int msAgo = (int) std::llround ((double) (last - s) / sr * 1000.0);
+            g.setColour (juce::Colours::white.withAlpha (0.35f));
+            g.drawText (juce::String (msAgo) + " ms", (int) x + 3, (int) (r.getBottom() - 15), 56, 12,
+                        juce::Justification::left);
+        }
+    };
+
+    if (beatMode && hostBpm.hasValue() && audioProcessor.isScopeBeatOffsetValid())
+    {
+        const double spb = sr * 60.0 / juce::jmax (20.0, *hostBpm); // samples per beat
+        const double offset = audioProcessor.getScopeBeatOffset();  // beats at 'first' sample
+        const int64_t first = snapTotal - N;
+
+        const double hbFirst = offset + (double) first / spb;
+        const double hbLast = offset + (double) (first + N - 1) / spb;
+
+        for (int k = (int) std::ceil (hbFirst); k <= (int) std::floor (hbLast); ++k)
+        {
+            const double samplePos = ((double) k - offset) * spb; // absolute sample of beat k
+            const int i = (int) (samplePos - (double) first);
+            if (i < 0 || i >= N)
+                continue;
+
+            const float x = r.getX() + (float) i / (float) (N - 1) * r.getWidth();
+            const bool isBar = (k % 4) == 0;
+
+            g.setColour (juce::Colours::white.withAlpha (isBar ? 0.18f : 0.08f));
+            g.drawVerticalLine ((int) x, r.getY(), r.getBottom());
+
+            if (isBar)
+            {
+                g.setFont (juce::Font (juce::FontOptions (10.0f)));
+                g.setColour (juce::Colours::white.withAlpha (0.35f));
+                g.drawText (juce::String (k / 4 + 1), (int) x + 3, (int) (r.getY() + 4), 30, 12,
+                            juce::Justification::left);
+            }
+        }
+
+        return;
+    }
+
+    // ms ruler - also the fallback when beat mode has no host tempo
+    drawMsRuler ();
+
+    if (beatMode)
+    {
+        g.setColour (juce::Colours::white.withAlpha (0.4f));
+        g.setFont (juce::Font (juce::FontOptions (10.5f)));
+        g.drawText ("no host tempo - ms ruler", (int) (r.getX() + 8), (int) (r.getBottom() - 32), 200, 13,
+                    juce::Justification::left);
+    }
+}
+
+//==============================================================================
+float IAMDeafAudioProcessorEditor::getParamValue (const juce::String& paramID) const
+{
+    if (auto* p = dynamic_cast<juce::AudioParameterFloat*> (apvts.getParameter (paramID)))
+        return p->get();
+
+    return 0.0f;
+}
+
+int IAMDeafAudioProcessorEditor::windowPresetIndex() const
+{
+    return juce::jlimit (0, numWindowPresets - 1,
+                         (int) std::lround (getParamValue (IAMDeafAudioProcessor::scopeWinID)));
+}
+
+double IAMDeafAudioProcessorEditor::windowPresetSeconds (int presetIndex) const
+{
+    presetIndex = juce::jlimit (0, numWindowPresets - 1, presetIndex);
+    const auto& p = windowPresets[presetIndex];
+
+    if (p.beats > 0.0)
+    {
+        const double bpm = hostBpm.hasValue() ? *hostBpm : 120.0;
+        return p.beats * 60.0 / juce::jmax (20.0, bpm);
+    }
+
+    return p.ms * 0.001;
+}
+
+int IAMDeafAudioProcessorEditor::currentWindowSamples() const
+{
+    const double sr = audioProcessor.getSampleRate();
+    const double zoom = juce::jlimit (0.25, 4.0, (double) getParamValue (IAMDeafAudioProcessor::scopeZoomID));
+    const double seconds = windowPresetSeconds (windowPresetIndex()) / zoom;
+
+    return juce::jlimit (64, audioProcessor.getScopeRingLength(), (int) (seconds * sr));
+}
+
+juce::Rectangle<int> IAMDeafAudioProcessorEditor::scopeArea() const
+{
+    return { 280, 124, getWidth() - 300, getHeight() - 234 };
+}
+
+void IAMDeafAudioProcessorEditor::mouseWheelMove (const juce::MouseEvent& e, const juce::MouseWheelDetails& wheel)
+{
+    if (!scopeArea().contains (e.getPosition()))
+        return;
+
+    if (auto* p = dynamic_cast<juce::AudioParameterFloat*> (apvts.getParameter (IAMDeafAudioProcessor::scopeZoomID)))
+    {
+        // JUCE convention: positive deltaY = increase = zoom in.
+        const float step = (wheel.deltaY > 0.0f ? 0.15f : -0.15f)
+                         * (e.mods.isShiftDown() ? 0.3f : 1.0f);
+        const float newZoom = juce::jlimit (0.25f, 4.0f, p->get() * (1.0f + step));
+        p->setValueNotifyingHost (p->getNormalisableRange().convertTo0to1 (newZoom));
+    }
+}
+
+void IAMDeafAudioProcessorEditor::mouseDoubleClick (const juce::MouseEvent& e)
+{
+    if (scopeArea().contains (e.getPosition()))
+        setParam (IAMDeafAudioProcessor::scopeZoomID, 1.0f);
+}
+
 void IAMDeafAudioProcessorEditor::timerCallback()
 {
-    constexpr int L = IAMDeafAudioProcessor::scopeLength;
+    // Host transport (for the beat grid).
+    hostBpm.reset();
+    hostPlaying = false;
+    if (auto* ph = audioProcessor.getPlayHead())
+        if (auto info = ph->getPosition())
+        {
+            if (auto bpm = info->getBpm())
+                hostBpm = *bpm;
+            hostPlaying = info->getIsPlaying();
+        }
 
-    // Snapshot scope data (thread-safe inside the processor)
-    audioProcessor.readScopeData (scopeBuf.data());
+    if (!paused)
+    {
+        displayWindow = currentWindowSamples();
+        scopeBuf.assign ((size_t) displayWindow * 4, 0.0f);
+        snapshotTotal = audioProcessor.readScopeData (scopeBuf.data(), displayWindow);
 
-    // Main summed trace
-    for (int i = 0; i < L; ++i)
-        sumBuf[(size_t) i] = 0.5f * (scopeBuf[(size_t) i] + scopeBuf[(size_t) i + L]);
+        // Summed traces
+        sumBuf.assign ((size_t) displayWindow, 0.0f);
+        scSumBuf.assign ((size_t) displayWindow, 0.0f);
+        for (int i = 0; i < displayWindow; ++i)
+        {
+            sumBuf[(size_t) i] = 0.5f * (scopeBuf[(size_t) i]
+                                       + scopeBuf[(size_t) i + displayWindow]);
+            scSumBuf[(size_t) i] = 0.5f * (scopeBuf[(size_t) i + 2 * displayWindow]
+                                         + scopeBuf[(size_t) i + 3 * displayWindow]);
+        }
 
-    // Auto-scale: find peak over all four channels, smooth the scale factor
-    float peak = 0.0f;
-    for (int i = 0; i < L * 4; ++i)
-        peak = juce::jmax (peak, std::abs (scopeBuf[(size_t) i]));
+        // Auto-scale: find the peak over all four channels of the window,
+        // smooth the scale factor.
+        float peak = 0.0f;
+        for (int i = 0; i < displayWindow * 4; ++i)
+            peak = juce::jmax (peak, std::abs (scopeBuf[(size_t) i]));
 
-    const float targetScale = (peak > 0.005f) ? (1.0f / peak) : 1.0f;
-    scopeScale += (targetScale - scopeScale) * 0.08f;
+        const float targetScale = (peak > 0.005f) ? (1.0f / peak) : 1.0f;
+        autoScale += (targetScale - autoScale) * 0.08f;
+    }
 
-    // Smooth the GR meter
+    // Keep the window combo in sync with the parameter (host-side changes).
+    if (windowCombo.getSelectedItemIndex() != windowPresetIndex())
+        windowCombo.setSelectedItemIndex (windowPresetIndex());
+
+    // GR meter keeps updating while the scope is paused
     grSmoothed += (audioProcessor.getGainReductionDb() - grSmoothed) * 0.2f;
 
     updateViewControls();

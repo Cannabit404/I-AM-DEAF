@@ -47,9 +47,9 @@ class SegToggle : public juce::Component
 {
 public:
     SegToggle (juce::AudioProcessorValueTreeState& vts,
-              const juce::String& paramID,
-              juce::String optionA,
-              juce::String optionB);
+               const juce::String& paramID,
+               juce::String optionA,
+               juce::String optionB);
 
     void paint (juce::Graphics&) override;
     void mouseDown (const juce::MouseEvent&) override;
@@ -71,6 +71,8 @@ public:
 
     void paint (juce::Graphics&) override;
     void resized() override;
+    void mouseWheelMove (const juce::MouseEvent&, const juce::MouseWheelDetails&) override;
+    void mouseDoubleClick (const juce::MouseEvent&) override;
 
 private:
     void timerCallback() override;
@@ -78,30 +80,49 @@ private:
     void setParam (const juce::String& paramID, float value);
     void updateViewControls();
     void drawScope (juce::Graphics& g, juce::Rectangle<int> area);
+    void drawScopeGrid (juce::Graphics& g, const juce::Rectangle<int> area,
+                        int windowSamples, int64_t snapshotTotal) const;
     void drawGainMeter (juce::Graphics& g, juce::Rectangle<int> area);
+
+    float getParamValue (const juce::String& paramID) const;
+    int windowPresetIndex() const;
+    // Length in seconds of the selected time-window preset. Beat-based presets
+    // use the host tempo when available, otherwise a 120 BPM fallback.
+    double windowPresetSeconds (int presetIndex) const;
+    int currentWindowSamples() const;
+    juce::Rectangle<int> scopeArea() const;
 
     IAMDeafAudioProcessor& audioProcessor;
     juce::AudioProcessorValueTreeState& apvts;
 
-    // Scope snapshot (4 channels x scopeLength floats) + display smoothing
+    // Scope snapshot (4 channels x display window) + display state
     std::vector<float> scopeBuf;
-    std::vector<float> sumBuf; // scratch for summed (L+R)/2 traces
-    float scopeScale = 1.0f;
+    std::vector<float> sumBuf;  // scratch for summed (L+R)/2 traces
+    std::vector<float> scSumBuf;
+    int displayWindow = 8192;   // samples currently displayed
+    int64_t snapshotTotal = 0;  // total samples written at snapshot time
+    float autoScale = 1.0f;     // peak-normalisation factor (Auto amp scale)
     float grSmoothed = 0.0f;
-    int lastView = -1;
+    bool paused = false;
     int lastSplit = -1;
     bool lastFilterOn = false;
+
+    // Host transport (refreshed by the timer; empty when the host gives none)
+    juce::Optional<double> hostBpm;
+    bool hostPlaying = false;
 
     // Controls
     Knob knobThreshold, knobRatio, knobAttack;
     Knob knobRelease, knobMix, knobOutput;
     Knob knobHpf, knobLpf;
     SegToggle viewToggle, sourceToggle, detectionToggle, triggerToggle;
+    SegToggle gridToggle, ampScaleToggle;
 
     juce::TextButton splitBtn, bypassBtn, filterOnBtn;
     juce::TextButton trMainSumBtn, trSideSumBtn;
     juce::TextButton trMainLBtn, trMainRBtn, trSideLBtn, trSideRBtn;
-    juce::TextButton presetsBtn;
+    juce::TextButton presetsBtn, pauseBtn;
+    juce::ComboBox windowCombo;
     juce::Label scStatusLabel;
 
     // Bindings for the boolean ToggleButton parameters (must outlive the editor).
