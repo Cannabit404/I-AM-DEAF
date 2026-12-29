@@ -1,0 +1,548 @@
+/*
+    Headless test host for the "I Am Deaf" VST3 sidechain ducker.
+
+    Loads the built .vst3 binary through juce_audio_processors_headless,
+    feeds it deterministic test signals and measures the ducking behaviour:
+
+      Test A  internal trigger (Trigger = Internal): main signal ducks itself
+      Test A2 below threshold: no ducking, unity gain
+      Test B  sidechain bus connected: ducking driven by the sidechain only
+      Test C  Bypass: bit-exact pass-through
+      Test D  Output trim with no trigger source
+      Test E  SC HPF/LPF filtering shapes the sidechain detector
+
+    Run:  TestHost.exe [path\to\I Am Deaf.vst3]
+*/
+
+#include <juce_core/juce_core.h>
+#include <juce_audio_processors_headless/juce_audio_processors_headless.h>
+
+#include <cmath>
+#include <cstdio>
+
+namespace
+{
+    //==============================================================================
+    constexpr double testSampleRate = 44100.0;
+    constexpr int    blockSize  = 4096;
+
+    int failures = 0;
+    int checks   = 0;
+
+    void check (bool condition, const juce::String& what)
+    {
+        ++checks;
+        std::printf ("  [%s] %s\n", condition ? "PASS" : "FAIL", what.toRawUTF8());
+        if (! condition)
+            ++failures;
+    }
+
+    void section (const juce::String& title)
+    {
+        std::printf ("\n=== %s ===\n", title.toRawUTF8());
+    }
+
+    //==============================================================================
+    // Signal / measurement helpers
+
+    double rmsDbOf (const float* data, int numSamples)
+    {
+        double sum = 0.0;
+        for (int i = 0; i < numSamples; ++i)
+            sum += (double) data[i] * (double) data[i];
+
+        const double mean = sum / (double) juce::jmax (1, numSamples);
+        return 10.0 * std::log10 (mean + 1e-20);
+    }
+
+    // Stereo sine with the given peak amplitude on the given channels.
+    void fillSine (juce::AudioBuffer<float>& buf,
+                   std::initializer_list<int> channels,
+                   float peak, double freqHz)
+    {
+        const int n = buf.getNumSamples();
+
+        for (int ch : channels)
+        {
+            auto* p = buf.getWritePointer (ch);
+            for (int i = 0; i < n; ++i)
+                p[i] = peak * (float) std::sin (2.0 * juce::MathConstants<double>::pi
+                                                * freqHz * (double) i / testSampleRate);
+        }
+    }
+
+    //==============================================================================
+    // Parameter handling.
+    //
+    // The host sees the controller's VST3Parameter wrappers, whose values are
+    // normalised 0..1. The plugin's NormalisableRange definitions are mirrored
+    // here (they must stay in sync with Source/PluginProcessor.cpp) so actual
+    // values can be converted to normalised form exactly, skew included.
+
+    const juce::NormalisableRange<float> thresholdRange (-60.0f, 0.0f, 0.1f);
+    const juce::NormalisableRange<float> ratioRange     (0.0f, 1000.0f, 1.0f);
+    const juce::NormalisableRange<float> attackRange    (0.1f, 100.0f, 0.01f, 0.3f);
+    const juce::NormalisableRange<float> releaseRange   (10.0f, 1000.0f, 0.1f, 0.3f);
+    const juce::NormalisableRange<float> detectionRange (0.0f, 1.0f, 1.0f);
+    const juce::NormalisableRange<float> triggerRange   (0.0f, 1.0f, 1.0f);
+    const juce::NormalisableRange<float> hpfRange       (20.0f, 500.0f, 1.0f, 0.5f);
+    const juce::NormalisableRange<float> lpfRange       (1000.0f, 16000.0f, 1.0f, 0.4f);
+    const juce::NormalisableRange<float> mixRange       (0.0f, 100.0f, 0.1f);
+    const juce::NormalisableRange<float> outputRange    (-24.0f, 24.0f, 0.1f);
+
+    // The processor overrides getBypassParameter(), so the VST3 wrapper does
+    // NOT add its own 'byps' bool - the plugin's "Bypass" (hashed id) is the
+    // single canonical bypass. The wrapper-provided id is kept here
+    // defensively, in case a build ever exposes it again.
+    const juce::String wrapperBypassId = "1652125811"; // 0x62797073
+
+    // Hosted parameters (everything a hosted plugin exposes) carry a stable
+    // format-specific id; the plain AudioProcessorParameter base does not.
+    juce::String paramIdOf (juce::AudioProcessorParameter* p)
+    {
+        if (auto* hosted = dynamic_cast<juce::HostedAudioProcessorParameter*> (p))
+            return hosted->getParameterID();
+
+        return {};
+    }
+
+    juce::AudioProcessorParameter* findParam (juce::AudioPluginInstance& inst,
+                                              const juce::String& name)
+    {
+        for (auto* p : inst.getParameters())
+        {
+            if (p->getName (256) != name)
+                continue;
+
+            if (name == "Bypass" && paramIdOf (p) == wrapperBypassId)
+                continue; // wrapper-provided bypass, not the plugin's
+
+            return p;
+        }
+        return nullptr;
+    }
+
+    void setParam (juce::AudioPluginInstance& inst, const juce::String& name, float actualValue)
+    {
+        auto* p = findParam (inst, name);
+        jassert (p != nullptr);
+
+        if (p == nullptr)
+            return;
+
+        float normalised = 0.0f;
+
+        if (name == "Threshold")       normalised = thresholdRange.convertTo0to1 (actualValue);
+        else if (name == "Ratio")      normalised = ratioRange.convertTo0to1 (actualValue);
+        else if (name == "Attack")     normalised = attackRange.convertTo0to1 (actualValue);
+        else if (name == "Release")    normalised = releaseRange.convertTo0to1 (actualValue);
+        else if (name == "Detection")  normalised = detectionRange.convertTo0to1 (actualValue);
+        else if (name == "Trigger")    normalised = triggerRange.convertTo0to1 (actualValue);
+        else if (name == "SC HPF")     normalised = hpfRange.convertTo0to1 (actualValue);
+        else if (name == "SC LPF")     normalised = lpfRange.convertTo0to1 (actualValue);
+        else if (name == "Mix")        normalised = mixRange.convertTo0to1 (actualValue);
+        else if (name == "Output")     normalised = outputRange.convertTo0to1 (actualValue);
+        else if (name == "Filter On" || name == "Bypass")
+            normalised = actualValue > 0.5f ? 1.0f : 0.0f;
+        else
+            jassertfalse; // unknown parameter
+
+        p->setValueNotifyingHost (normalised);
+    }
+
+    //==============================================================================
+    // Plugin loading
+
+    std::unique_ptr<juce::AudioPluginInstance> loadPlugin (const juce::String& path,
+                                                           juce::String& errorMessage)
+    {
+        juce::AudioPluginFormatManager formats;
+        juce::addHeadlessDefaultFormatsToManager (formats);
+
+        juce::OwnedArray<juce::PluginDescription> descriptions;
+        for (auto* format : formats.getFormats())
+            format->findAllTypesForFile (descriptions, path);
+
+        if (descriptions.isEmpty())
+        {
+            errorMessage = "No plugin types found in file: " + path;
+            return nullptr;
+        }
+
+        // Prefer the VST3 description if the file happens to contain several.
+        juce::PluginDescription* chosen = descriptions[0];
+        for (auto* d : descriptions)
+            if (d->fileOrIdentifier.endsWithIgnoreCase (".vst3"))
+                chosen = d;
+
+        return formats.createPluginInstance (*chosen, testSampleRate, blockSize, errorMessage);
+    }
+
+    //==============================================================================
+    // Test A / A2: internal trigger mode.
+    //
+    // With Trigger = Internal the main input drives the detector itself.
+    // A -6 dBFS-peak sine has an RMS of -9.03 dBFS. In RMS detection the
+    // envelope follows the squared waveform, whose 880 Hz ripple is fast
+    // compared with the 3 ms attack, so the follower settles near the peak
+    // of the square: the detector reads about -6 dBFS rather than the true
+    // -9.03 dBFS RMS. With Threshold -24 and Ratio 200 (real ratio
+    // 1 + 20^2 = 401) that predicts a steady-state gain reduction of about
+    // 17.9 dB; the measured value sits in the 12..18 dB window below.
+
+    void testInternalTrigger (juce::AudioPluginInstance& inst)
+    {
+        section ("Test A: internal trigger ducking");
+
+        setParam (inst, "Trigger",   1.0f);   // Internal
+        setParam (inst, "Threshold", -24.0f);
+        setParam (inst, "Ratio",     200.0f); // ~401 : 1
+        setParam (inst, "Detection", 1.0f);   // RMS
+        setParam (inst, "Mix",       100.0f);
+        setParam (inst, "Output",    0.0f);
+
+        inst.prepareToPlay (testSampleRate, blockSize);
+
+        // Parameter round-trip: the normalised value the host sees must match
+        // the normalised form of the actual value we asked for.
+        auto* thr = findParam (inst, "Threshold");
+        check (thr != nullptr && std::abs (thr->getValue() - thresholdRange.convertTo0to1 (-24.0f)) < 1e-4f,
+               "Threshold parameter round-trips through the host");
+
+        juce::AudioBuffer<float> probe (2, blockSize);
+        fillSine (probe, { 0, 1 }, 0.5f, 440.0); // -6 dBFS peak
+        const double inRms = rmsDbOf (probe.getReadPointer (0), blockSize);
+
+        juce::MidiBuffer midi;
+        juce::AudioBuffer<float> buf (2, blockSize);
+
+        fillSine (buf, { 0, 1 }, 0.5f, 440.0);   // settling block
+        inst.processBlock (buf, midi);
+
+        fillSine (buf, { 0, 1 }, 0.5f, 440.0);   // measured block
+        inst.processBlock (buf, midi);
+
+        const double outRms = rmsDbOf (buf.getReadPointer (0), blockSize);
+
+        std::printf ("  input RMS      : %6.2f dBFS\n", inRms);
+        std::printf ("  output RMS     : %6.2f dBFS\n", outRms);
+        std::printf ("  gain reduction : %6.2f dB\n", inRms - outRms);
+
+        check (std::abs (inRms - (-9.03)) < 0.5,
+               "input RMS is about -9 dBFS (-6 dBFS peak sine)");
+
+        const double dropDb = inRms - outRms;
+        check (dropDb > 12.0 && dropDb < 18.0,
+               "internal trigger ducks by ~15 dB (12..18 dB window)");
+        check (outRms < -18.0, "output level clearly reduced");
+    }
+
+    void testBelowThreshold (juce::AudioPluginInstance& inst)
+    {
+        section ("Test A2: below threshold, no ducking");
+
+        setParam (inst, "Threshold", 0.0f); // -9 dBFS RMS is below 0 dBFS
+
+        juce::AudioBuffer<float> buf (2, blockSize);
+        fillSine (buf, { 0, 1 }, 0.5f, 440.0);
+
+        const double inRms = rmsDbOf (buf.getReadPointer (0), blockSize);
+
+        juce::MidiBuffer midi;
+        inst.processBlock (buf, midi); // envelope already settled from Test A
+
+        const double outRms = rmsDbOf (buf.getReadPointer (0), blockSize);
+
+        std::printf ("  input RMS  : %6.2f dBFS\n", inRms);
+        std::printf ("  output RMS : %6.2f dBFS\n", outRms);
+
+        check (std::abs (inRms - outRms) < 0.5,
+               "signal below threshold passes through unchanged");
+    }
+
+    //==============================================================================
+    // Test B: the real sidechain bus.
+    //
+    // The layout is switched to two stereo input buses (main + sidechain)
+    // while the instance is still deactivated, then prepared again. Host
+    // buffer layout: ch0-1 main in, ch2-3 sidechain in, ch0-1 main out.
+
+    void testSidechainBus (juce::AudioPluginInstance& inst)
+    {
+        section ("Test B: sidechain bus routing");
+
+        // The bus layout can only be changed while the plug-in is inactive:
+        // Test A prepared (and thus activated) the instance, so deactivate
+        // it first - exactly what a real host does before setBusArrangements.
+        inst.releaseResources();
+
+        juce::AudioProcessor::BusesLayout layout;
+        layout.inputBuses.add  (juce::AudioChannelSet::stereo());
+        layout.inputBuses.add  (juce::AudioChannelSet::stereo());
+        layout.outputBuses.add (juce::AudioChannelSet::stereo());
+
+        check (inst.setBusesLayout (layout), "sidechain layout accepted");
+        check (inst.getTotalNumInputChannels() == 4, "host buffer has 4 input channels");
+
+        setParam (inst, "Trigger",   0.0f);   // Sidechain
+        setParam (inst, "Threshold", -24.0f);
+        setParam (inst, "Ratio",     200.0f);
+        setParam (inst, "Detection", 1.0f);   // RMS
+        setParam (inst, "Filter On", 0.0f);
+        setParam (inst, "Mix",       100.0f);
+        setParam (inst, "Output",    0.0f);
+
+        inst.prepareToPlay (testSampleRate, blockSize);
+
+        juce::MidiBuffer midi;
+        juce::AudioBuffer<float> buf (4, blockSize);
+
+        // -30 dBFS-peak main (RMS -33.0 dB), loud sidechain (-6 dBFS peak).
+        auto runBlock = [&] (float mainPeak, float scPeak)
+        {
+            buf.clear();
+            fillSine (buf, { 0, 1 }, mainPeak, 440.0);
+            if (scPeak > 0.0f)
+                fillSine (buf, { 2, 3 }, scPeak, 440.0);
+            inst.processBlock (buf, midi);
+        };
+
+        // Phase 1: loud sidechain ducks the (quiet) main signal.
+        runBlock (0.0316f, 0.5f); // settling
+        runBlock (0.0316f, 0.5f); // measured
+
+        const double inRms  = -33.01; // -30 dBFS peak sine RMS, computed analytically
+        const double outRms = rmsDbOf (buf.getReadPointer (0), blockSize);
+
+        std::printf ("  main RMS in    : %6.2f dBFS\n", inRms);
+        std::printf ("  main RMS out   : %6.2f dBFS\n", outRms);
+        std::printf ("  sidechain gain reduction: %6.2f dB\n", inRms - outRms);
+
+        const double dropDb = inRms - outRms;
+        check (dropDb > 10.0 && dropDb < 18.0,
+               "sidechain drives ducking (~15 dB, 10..18 dB window)");
+
+        // Phase 2: sidechain silent -> envelope releases, gain returns to 0.
+        // In RMS detection the envelope follows the squared signal, so the
+        // level (= sqrt(envelope)) decays at half the envelope's dB rate:
+        // release 120 ms at 44.1 kHz gives ~3.36 dB per 4096-sample block.
+        // Eight blocks pull the level ~27 dB down, well below the -24 dB
+        // threshold, so the gain must be back at unity.
+        for (int i = 0; i < 8; ++i)
+            runBlock (0.0316f, 0.0f);
+
+        const double outRms2 = rmsDbOf (buf.getReadPointer (0), blockSize);
+
+        std::printf ("  main RMS out (SC silent): %6.2f dBFS\n", outRms2);
+        check (std::abs (inRms - outRms2) < 0.5,
+               "ducking releases when the sidechain goes silent");
+    }
+
+    //==============================================================================
+    // Test C: bypass.
+    //
+    // The processor overrides getBypassParameter(), so the host sees exactly
+    // one "Bypass" parameter - the plugin's own - and it must route to the
+    // DSP (bit-exact pass-through when on).
+    //
+    // The layout is still the 4-channel sidechain one from Test B, with a
+    // loud sidechain: without bypass the main would be ducked, with bypass
+    // the output must be bit-exact input.
+
+    void testBypass (juce::AudioPluginInstance& inst)
+    {
+        section ("Test C: bypass pass-through");
+
+        int bypassCount = 0;
+        juce::AudioProcessorParameter* pluginBypass = nullptr;
+
+        for (auto* p : inst.getParameters())
+        {
+            if (p->getName (256) != "Bypass")
+                continue;
+
+            ++bypassCount;
+            if (paramIdOf (p) != wrapperBypassId)
+                pluginBypass = p;
+        }
+
+        check (bypassCount == 1, "host sees exactly one Bypass parameter");
+        check (pluginBypass != nullptr, "that Bypass is the plugin's own (not the wrapper's)");
+
+        setParam (inst, "Trigger",   1.0f);   // would duck loudly without bypass
+        setParam (inst, "Threshold", -24.0f);
+        setParam (inst, "Ratio",     200.0f);
+        setParam (inst, "Mix",       100.0f);
+        setParam (inst, "Output",    0.0f);
+
+        juce::MidiBuffer midi;
+        juce::AudioBuffer<float> buf (4, blockSize);
+        juce::AudioBuffer<float> saved (2, blockSize);
+
+        fillSine (buf, { 0, 1 }, 0.5f, 440.0);
+        fillSine (buf, { 2, 3 }, 0.5f, 440.0); // loud sidechain
+
+        for (int ch = 0; ch < 2; ++ch)
+            for (int i = 0; i < blockSize; ++i)
+                saved.getWritePointer (ch)[i] = buf.getReadPointer (ch)[i];
+
+        setParam (inst, "Bypass", 1.0f);
+        inst.processBlock (buf, midi);
+
+        double maxDiff = 0.0;
+        for (int ch = 0; ch < 2; ++ch)
+            for (int i = 0; i < blockSize; ++i)
+                maxDiff = juce::jmax (maxDiff,
+                                      (double) std::abs (buf.getReadPointer (ch)[i]
+                                                         - saved.getReadPointer (ch)[i]));
+
+        std::printf ("  max |out - in|: %.3e\n", maxDiff);
+        check (maxDiff < 1e-6, "bypassed output is bit-exact input");
+
+        setParam (inst, "Bypass", 0.0f);
+    }
+
+    //==============================================================================
+    // Test D: output trim with no ducking.
+
+    void testOutputTrim (juce::AudioPluginInstance& inst)
+    {
+        section ("Test D: output trim");
+
+        setParam (inst, "Trigger",   1.0f);   // internal
+        setParam (inst, "Threshold", 0.0f);   // -9 dBFS RMS stays below -> no ducking
+        setParam (inst, "Mix",       100.0f);
+        setParam (inst, "Output",    -12.0f);
+
+        juce::MidiBuffer midi;
+        juce::AudioBuffer<float> buf (4, blockSize);
+
+        // Fresh input for every block: the output is written into the same
+        // buffer, so re-processing without refilling would attenuate twice.
+        for (int block = 0; block < 2; ++block)
+        {
+            fillSine (buf, { 0, 1 }, 0.5f, 440.0); // -6 dBFS peak, RMS -9.03 dBFS
+            inst.processBlock (buf, midi);
+        }
+
+        const double outRms = rmsDbOf (buf.getReadPointer (0), blockSize);
+
+        std::printf ("  input RMS  : %6.2f dBFS\n", -9.03);
+        std::printf ("  output RMS : %6.2f dBFS\n", outRms);
+
+        check (std::abs ((-9.03 - outRms) - 12.0) < 0.5,
+               "Output -12 dB trims the level by 12 dB");
+    }
+
+    //==============================================================================
+    // Test E: sidechain filtering.
+    //
+    // With Filter On, the sidechain passes through a one-pole HPF (SC HPF)
+    // and a one-pole LPF (SC LPF) before detection. A 100 Hz trigger below
+    // the HPF cutoff must be heavily attenuated, producing much less ducking
+    // than with the filter wide open.
+
+    void testSidechainFilter (juce::AudioPluginInstance& inst)
+    {
+        section ("Test E: sidechain HPF/LPF filtering");
+
+        setParam (inst, "Trigger",   0.0f);   // Sidechain
+        setParam (inst, "Threshold", -24.0f);
+        setParam (inst, "Ratio",     200.0f);
+        setParam (inst, "Detection", 1.0f);   // RMS
+        setParam (inst, "Filter On", 1.0f);
+        setParam (inst, "SC LPF",    16000.0f); // wide open
+        setParam (inst, "Mix",       100.0f);
+        setParam (inst, "Output",    0.0f);
+
+        juce::MidiBuffer midi;
+        juce::AudioBuffer<float> buf (4, blockSize);
+
+        // Returns the steady-state gain reduction (dB) for a 100 Hz sidechain.
+        auto duckingFor = [&] (float hpfHz) -> double
+        {
+            setParam (inst, "SC HPF", hpfHz);
+
+            // Six blocks let the envelope settle from its previous state
+            // (release 120 ms needs ~4.5 blocks to travel the full distance).
+            for (int block = 0; block < 6; ++block)
+            {
+                buf.clear();
+                fillSine (buf, { 0, 1 }, 0.0316f, 440.0); // quiet main
+                fillSine (buf, { 2, 3 }, 0.5f, 100.0);    // 100 Hz trigger
+                inst.processBlock (buf, midi);
+            }
+
+            return -33.01 - rmsDbOf (buf.getReadPointer (0), blockSize);
+        };
+
+        const double grFiltered = duckingFor (500.0f); // 100 Hz below cutoff
+        const double grOpen     = duckingFor (20.0f);  // HPF wide open
+
+        std::printf ("  GR, SC HPF 500 Hz (100 Hz trigger filtered): %6.2f dB\n", grFiltered);
+        std::printf ("  GR, SC HPF  20 Hz (100 Hz trigger passes) : %6.2f dB\n", grOpen);
+
+        check (grFiltered < 8.0, "HPF above the trigger frequency kills most of the ducking");
+        check (grOpen > 12.0, "open HPF lets the trigger duck normally");
+        check (grOpen - grFiltered > 8.0, "SC HPF measurably shapes the detector");
+    }
+
+    //==============================================================================
+    // Parameter export check.
+
+    void testParameterExport (juce::AudioPluginInstance& inst)
+    {
+        section ("Parameter export");
+
+        std::printf ("  %d parameters visible to the host:\n",
+                     (int) inst.getParameters().size());
+
+        for (auto* p : inst.getParameters())
+            std::printf ("    %-24s id %s\n",
+                         p->getName (256).toRawUTF8(), paramIdOf (p).toRawUTF8());
+
+        const juce::StringArray expected
+            { "Threshold", "Ratio", "Attack", "Release", "Detection", "Trigger",
+              "Filter On", "SC HPF", "SC LPF", "Mix", "Output", "Bypass" };
+
+        for (const auto& name : expected)
+            check (findParam (inst, name) != nullptr, name + " is exposed to the host");
+    }
+}
+
+//==============================================================================
+int main (int argc, char* argv[])
+{
+    // The thread that first touches the MessageManager becomes the message
+    // thread; everything below runs synchronously on it, so no dispatch
+    // loop is needed.
+    juce::MessageManager::getInstance();
+
+    juce::String pluginPath = argc > 1
+        ? juce::String::fromUTF8 (argv[1])
+        : juce::String ("build\\IAMDeaf_artefacts\\Release\\VST3\\I Am Deaf.vst3");
+
+    juce::String errorMessage;
+    auto plugin = loadPlugin (pluginPath, errorMessage);
+
+    if (plugin == nullptr)
+    {
+        std::printf ("ERROR: could not load '%s': %s\n",
+                     pluginPath.toRawUTF8(), errorMessage.toRawUTF8());
+        return 2;
+    }
+
+    std::printf ("Loaded '%s' from %s\n",
+                 plugin->getPluginDescription().name.toRawUTF8(), pluginPath.toRawUTF8());
+
+    testParameterExport (*plugin);
+    testInternalTrigger (*plugin);
+    testBelowThreshold (*plugin);
+    testSidechainBus (*plugin);
+    testBypass (*plugin);
+    testOutputTrim (*plugin);
+    testSidechainFilter (*plugin);
+
+    std::printf ("\n%d / %d checks passed\n", checks - failures, checks);
+    return failures == 0 ? 0 : 1;
+}
