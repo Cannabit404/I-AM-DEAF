@@ -309,6 +309,16 @@ void IAMDeafAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce
 
     grDb.store (std::max (0.0f, -duckEngine.lastGainDb));
 
+    // Tail-cut flash: note each force-release start, light the scope chip ~400 ms.
+    const uint64_t forceCount = duckEngine.forceStartCount;
+    if (forceCount != lastSeenForceCount.load ())
+    {
+        lastSeenForceCount.store (forceCount);
+        tailCutFlashUntil.store (monoSamples.load ()
+                                 + (int64_t) (0.4 * sampleRate));
+    }
+    monoSamples.fetch_add (numSamples);
+
     // ---------------------------------------------------------------------
     // Oscilloscope capture, six planes: dry main input, processed output and
     // the raw sidechain bus. Dry + SC let the editor re-render the frozen

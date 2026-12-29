@@ -11,7 +11,7 @@
       Test D  Output trim with no trigger source
       Test E  SC HPF/LPF filtering shapes the sidechain detector
       Test F  offline DuckingEngine reproduces the real-time DSP exactly
-      Test G  Tail Cut force-releases the duck on sustained sidechains
+      Test G  Tail Cut: max hold per engagement + silent-tail cap
 
     Run:  TestHost.exe [path\to\I Am Deaf.vst3]
 */
@@ -653,21 +653,25 @@ namespace
     }
 
     //==============================================================================
-    // Test G: tail cut.
+    // Test G: tail cut (two caps, one glide).
     //
-    // The tail-cut budget starts when the trigger ENDS (level drops below
-    // threshold). A burst of loud sidechain followed by silence: with a slow
-    // release the duck is still active long after the trigger ended; with
-    // Tail Cut active the gain must be back at unity within the budget.
+    // Case 1 - max hold per engagement: a SUSTAINED loud sidechain holds the
+    //   duck indefinitely without Tail Cut; with Tail Cut the duck may never
+    //   stay engaged longer than the budget, so the gain is back at unity
+    //   while the sidechain is still loud.
+    // Case 2 - silent tail: a burst followed by silence. Without Tail Cut the
+    //   slow release drags the duck on; with Tail Cut the tail is capped from
+    //   the moment the trigger falls silent.
 
     void testTailCut (juce::AudioPluginInstance& inst)
     {
-        section ("Test G: tail cut caps the ducking tail");
+        section ("Test G: tail cut caps hold and tail");
 
-        constexpr int numBlocks = 6;   // 2 burst blocks + 4 silence blocks
+        constexpr int numBlocks = 6;
 
+        // burstBlocks = loud sidechain blocks (numBlocks = fully sustained).
         // Returns the last block's RMS (comfortably past burst end + budget).
-        auto runCase = [&] (float tailCutMs) -> double
+        auto runCase = [&] (float tailCutMs, int burstBlocks) -> double
         {
             inst.releaseResources();
             inst.prepareToPlay (testSampleRate, blockSize);
@@ -692,7 +696,7 @@ namespace
             {
                 buf.clear();
                 fillSine (buf, { 0, 1 }, 0.0316f, 440.0);   // quiet main
-                if (b < 2)
+                if (b < burstBlocks)
                     fillSine (buf, { 2, 3 }, 0.5f, 440.0);  // trigger burst
 
                 inst.processBlock (buf, midi);
@@ -704,17 +708,31 @@ namespace
             return lastRms;
         };
 
-        const double inRms    = -33.01;
-        const double outNoCut = runCase (0.0f);
-        const double outCut   = runCase (100.0f);
+        const double inRms = -33.01;
 
-        std::printf ("  last-block RMS, Tail Cut off    : %6.2f dBFS\n", outNoCut);
-        std::printf ("  last-block RMS, Tail Cut 100 ms : %6.2f dBFS\n", outCut);
+        // ---- Case 1: sustained sidechain, max hold ----
+        const double holdNoCut = runCase (0.0f,   numBlocks);
+        const double holdCut   = runCase (100.0f, numBlocks);
 
-        check (inRms - outNoCut > 7.0,
+        std::printf ("  sustained, Tail Cut off    : %6.2f dBFS\n", holdNoCut);
+        std::printf ("  sustained, Tail Cut 100 ms : %6.2f dBFS\n", holdCut);
+
+        check (inRms - holdNoCut > 10.0,
+               "sustained sidechain holds the duck without Tail Cut");
+        check (std::abs (inRms - holdCut) < 0.5,
+               "max hold: sustained duck force-releases within the budget");
+
+        // ---- Case 2: burst then silence, silent tail ----
+        const double tailNoCut = runCase (0.0f,   2);
+        const double tailCut   = runCase (100.0f, 2);
+
+        std::printf ("  burst+silence, Tail Cut off    : %6.2f dBFS\n", tailNoCut);
+        std::printf ("  burst+silence, Tail Cut 100 ms : %6.2f dBFS\n", tailCut);
+
+        check (inRms - tailNoCut > 7.0,
                "slow release keeps the duck alive after the trigger ended");
-        check (std::abs (inRms - outCut) < 0.5,
-               "Tail Cut 100 ms caps the tail after the trigger end");
+        check (std::abs (inRms - tailCut) < 0.5,
+               "silent tail capped within the budget after trigger end");
     }
 
     //==============================================================================

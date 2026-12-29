@@ -45,10 +45,13 @@ struct DuckingEngine
     // Tail-cut state (only used when tailCutMs > 0)
     int64_t sampleCounter     = 0;
     int64_t releaseStartSample = -1;  // when the raw trigger last fell silent
+    int64_t engagementStartSample = -1;// when the duck last engaged (level > thr)
     bool    forceActive       = false;// mid forced-release glide
     bool    tailCutLatched    = false;// forced release done: stay at unity
     float   forcedGainDb      = 0.0f;
     float   trigRawLevel      = 0.0f; // fast-attack / slow-release raw trigger level
+    bool    rawWasActive      = true; // previous raw-active state (hit detection)
+    uint64_t forceStartCount  = 0;    // monotonic: UI flash diagnostic, survives reset()
 
     void reset()
     {
@@ -58,10 +61,12 @@ struct DuckingEngine
         lastGainDb = 0.0f;
         sampleCounter = 0;
         releaseStartSample = -1;
+        engagementStartSample = -1;
         forceActive = false;
         tailCutLatched = false;
         forcedGainDb = 0.0f;
         trigRawLevel = 0.0f;
+        rawWasActive = true;
     }
 
     //--------------------------------------------------------------------------
@@ -203,38 +208,64 @@ struct DuckingEngine
             // Mix: 0% = no ducking, 100% = full ducking.
             float gainDb = mix * targetDb;
 
-            // ---- Tail cut: cap the ducking TAIL ----
-            // The budget starts when the raw trigger signal falls silent
-            // (fast-attack / slow-release level below the floor). Once it ran
-            // out, the gain glides to unity (~8 ms, click-free) even if the
-            // natural release would drag on. A new hit cancels the force and
-            // re-arms the budget.
+            // ---- Tail cut: two caps, one glide ----
+            // (a) Max hold per engagement: while the level stays above the
+            //     threshold the duck may never last longer than Tail Cut ms;
+            //     it force-releases and re-arms when the level drops below.
+            //     (A one-shot longer than the knob gets cut mid-sample.)
+            // (b) Silent tail: once the raw trigger falls silent, the release
+            //     tail is capped from that moment.
+            // Either cap forces the gain to unity with the ~8 ms glide; the
+            // latch holds unity until the engagement ends (level drops).
             if (tailCutMs > 0.0f)
             {
-                if (trigRawLevel < 0.01f)
+                if (levelDb > thresholdDb)
                 {
-                    if (releaseStartSample < 0)
-                        releaseStartSample = sampleCounter;
-
-                    // !tailCutLatched is essential: gainDb here is the
-                    // NATURAL envelope gain; without the latch guard the
-                    // force would re-trigger from it every sample after a
-                    // completed cut (sawtooth re-ducking).
-                    if (!forceActive
-                        && !tailCutLatched
-                        && sampleCounter - releaseStartSample >= tailCutSamples
-                        && std::abs (gainDb) > 0.01f)
-                    {
-                        forceActive  = true;
-                        forcedGainDb = gainDb;   // glide from the current gain
-                    }
+                    if (engagementStartSample < 0)
+                        engagementStartSample = sampleCounter;
                 }
                 else
                 {
-                    releaseStartSample = -1;   // trigger active again
-                    forceActive = false;
-                    forcedGainDb = 0.0f;
+                    engagementStartSample = -1;   // engagement over: re-arm
                     tailCutLatched = false;
+                }
+
+                const bool rawActive = trigRawLevel >= 0.01f;
+                if (rawActive)
+                {
+                    // Only a silence -> active transition is a NEW HIT and
+                    // cancels an in-flight force. Cancelling on every active
+                    // sample would stall the glide on sustained material
+                    // (the max-hold cap could never complete).
+                    if (!rawWasActive)
+                    {
+                        releaseStartSample = -1;
+                        forceActive = false;
+                        forcedGainDb = 0.0f;
+                    }
+                }
+                else if (releaseStartSample < 0)
+                {
+                    releaseStartSample = sampleCounter;
+                }
+                rawWasActive = rawActive;
+
+                const bool holdExpired = engagementStartSample >= 0
+                    && sampleCounter - engagementStartSample >= tailCutSamples;
+                const bool tailExpired = releaseStartSample >= 0
+                    && sampleCounter - releaseStartSample >= tailCutSamples;
+
+                // !tailCutLatched is essential: gainDb here is the NATURAL
+                // envelope gain; without the latch guard the force would
+                // re-trigger from it every sample after a completed cut
+                // (sawtooth re-ducking).
+                if (!forceActive && !tailCutLatched
+                    && (holdExpired || tailExpired)
+                    && std::abs (gainDb) > 0.01f)
+                {
+                    forceActive  = true;
+                    forcedGainDb = gainDb;        // glide from the current gain
+                    ++forceStartCount;            // UI flash diagnostic
                 }
 
                 if (forceActive)
@@ -244,7 +275,7 @@ struct DuckingEngine
                     {
                         forcedGainDb = 0.0f;
                         forceActive  = false;
-                        tailCutLatched = true;  // stay at unity until the next hit
+                        tailCutLatched = true;
                     }
                     gainDb = forcedGainDb;
                 }

@@ -216,6 +216,10 @@ private:
     bool stoppedCacheValid = false;
     int lastTimerRate = 0;
 
+    // SC Sync phase anchor (held timebase shift; see timer tick).
+    double syncAnchorS = 0.0;
+    bool   syncAnchorValid = false;
+
     // Host transport (refreshed by the timer; empty when the host gives none)
     juce::Optional<double> hostBpm;
     bool hostPlaying = false;

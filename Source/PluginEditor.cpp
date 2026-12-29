@@ -929,11 +929,12 @@ void IAMDeafAudioProcessorEditor::resized()
     trSideRBtn.setBounds   (280 + (traceW + gap) * 5, traceY, traceW, traceH);
     stackBtn.setBounds     (280 + (traceW + gap) * 6, traceY, traceW, traceH);
 
-    // Above the trace row: preset dropdown + Matrix FX toggle.
-    tracePresetCombo.setBounds (488, H - 112, 140, 20);
-    matrixBtn.setBounds        (636, H - 112,  70, 20);
+    // Status row (well below the scope, so nothing clips into the scope):
+    // preset dropdown + Matrix FX toggle right-aligned, status text left.
+    tracePresetCombo.setBounds (W - 240, H - 54, 140, 20);
+    matrixBtn.setBounds        (W -  92, H - 56,  70, 22);
 
-    scStatusLabel.setBounds (280, H - 54, W - 310, 22);
+    scStatusLabel.setBounds (280, H - 54, W - 560, 22);
 
     buildHexSkin();
 }
@@ -1235,14 +1236,37 @@ void IAMDeafAudioProcessorEditor::drawScope (juce::Graphics& g, juce::Rectangle<
             g.setColour (juce::Colours::white.withAlpha (db == 0.0f ? 0.12f : 0.07f));
             g.drawHorizontalLine ((int) (cy - dy), r.getX(), r.getRight());
             g.drawHorizontalLine ((int) (cy + dy), r.getX(), r.getRight());
+        }
+    };
 
-            if (db != 0.0f && withLabels)
-            {
-                g.setColour (juce::Colours::white.withAlpha (0.35f));
-                g.drawText (juce::String ((int) db) + " dB",
-                            (int) (r.getRight() - 46), (int) (cy - dy - 13), 42, 11,
-                            juce::Justification::right);
-            }
+    // dB scale labels: drawn AFTER the traces on dark chips so they stay
+    // readable no matter how dense the waveform is (they used to be painted
+    // under the waveform at 35% white and vanished into it).
+    auto drawDbLabels = [&] (float cy, float halfScale, bool withLabels)
+    {
+        if (!withLabels)
+            return;
+
+        g.setFont (juce::Font (juce::FontOptions (10.0f)));
+
+        for (const float db : { -6.0f, -12.0f, -18.0f, -24.0f, -30.0f })
+        {
+            const float dy = std::pow (10.0f, db * 0.05f) * halfScale;
+            if (dy < 3.0f)
+                continue;
+
+            const int ty = (int) (cy - dy - 13);
+            if (ty < (int) r.getY() || ty + 13 > (int) r.getBottom())
+                continue;
+
+            const float tw = 42.0f;
+            const float rx = r.getRight() - 4.0f - tw;
+
+            g.setColour (juce::Colour (0xFF0A0A0C).withAlpha (0.78f));
+            g.fillRoundedRectangle (rx, (float) ty - 1.0f, tw, 13.0f, 3.0f);
+            g.setColour (juce::Colours::white.withAlpha (0.85f));
+            g.drawText (juce::String ((int) db) + " dB", (int) rx, ty,
+                        (int) tw, 11, juce::Justification::right);
         }
     };
 
@@ -1415,6 +1439,37 @@ void IAMDeafAudioProcessorEditor::drawScope (juce::Graphics& g, juce::Rectangle<
 
         for (size_t t = 0; t < traces.size(); ++t)
             drawOneTrace (t);
+
+        // Scale labels over the traces (readable chips).
+        if (dBMode)
+        {
+            if (stack)
+            {
+                for (int i = 0; i < laneCount; ++i)
+                    drawDbLabels (r.getY() + laneH * ((float) i + 0.5f),
+                                  laneH * 0.42f, i == 0);
+            }
+            else
+            {
+                drawDbLabels (r.getCentreY(), (float) H * 0.42f, true);
+            }
+        }
+
+        // ---- Tail-cut flash chip ("TC"), top-right corner ----
+        if (audioProcessor.isTailCutIndicating ())
+        {
+            const float cw = 34.0f, chh = 15.0f;
+            const float cx = r.getRight() - cw - 6.0f;
+            const float cy = r.getY() + 6.0f;
+
+            g.setColour (juce::Colour (0xFF0A0A0C).withAlpha (0.80f));
+            g.fillRoundedRectangle (cx, cy, cw, chh, 4.0f);
+            g.setColour (juce::Colour (0xFFCE93D8).withAlpha (0.9f));
+            g.drawRoundedRectangle (cx, cy, cw, chh, 4.0f, 1.0f);
+            g.setFont (juce::Font (juce::FontOptions (9.0f, juce::Font::bold)));
+            g.drawText ("TC", (int) cx, (int) cy + 1, (int) cw, (int) chh - 2,
+                        juce::Justification::centred);
+        }
 
         // ---- GR preview overlay (paused + previewed): the offline gain
         // envelope as a thin green line, -60 dB at the bottom of the scale ----
@@ -1935,7 +1990,7 @@ void IAMDeafAudioProcessorEditor::buildHexSkin()
     hexSkin = std::make_unique<juce::Image> (juce::Image::ARGB, W, H, true);
 
     juce::Graphics hg (*hexSkin);
-    hg.setColour (juce::Colour (0xFF9C27B0).withAlpha (0.10f));
+    hg.setColour (juce::Colour (0xFF9C27B0).withAlpha (0.17f));
 
     const float s = 26.0f;                          // hexagon radius
     const float vSpacing = std::sqrt (3.0f) * s;
@@ -1961,14 +2016,18 @@ void IAMDeafAudioProcessorEditor::buildHexSkin()
         }
     }
 
-    hg.strokePath (hexes, juce::PathStrokeType (1.0f));
+    hg.strokePath (hexes, juce::PathStrokeType (1.2f));
 }
 
 void IAMDeafAudioProcessorEditor::updateMatrix (double dt)
 {
     const int W = getWidth();
     const int H = getHeight();
-    const int colSpacing = 12;
+    // Width-aware spacing: ~72 columns at any window width, so the glyph
+    // budget spreads over the whole window instead of starving the right
+    // side (a fixed 12 px spacing made ~125 columns on wide windows and the
+    // per-frame cap only ever fed the leftmost ones).
+    const int colSpacing = juce::jmax (12, W / 72);
     const int cellH = 13;
     const int wantCols = juce::jmax (1, W / colSpacing);
     const int glyphCount = rainKatakana ? katakanaGlyphCount : asciiGlyphCount;
@@ -1990,7 +2049,10 @@ void IAMDeafAudioProcessorEditor::updateMatrix (double dt)
                 c.active   = true;
                 c.headY    = -matrixRng.nextFloat () * (float) H * 0.4f;
                 c.speed    = 90.0f + matrixRng.nextFloat () * 190.0f;
-                c.trailLen = 8 + matrixRng.nextInt (11);   // 8..18
+                // Wide layouts get shorter trails so the per-frame budget
+                // still reaches every column.
+                c.trailLen = (W > 1100) ? 5 + matrixRng.nextInt (6)    // 5..10
+                                        : 8 + matrixRng.nextInt (11);  // 8..18
                 c.chars.assign ((size_t) c.trailLen,
                                 (uint8_t) matrixRng.nextInt (glyphCount));
                 c.mutateIn = 0.08f + matrixRng.nextFloat () * 0.25f;
@@ -2020,13 +2082,18 @@ void IAMDeafAudioProcessorEditor::updateMatrix (double dt)
 void IAMDeafAudioProcessorEditor::drawMatrixRain (juce::Graphics& g)
 {
     const float H = (float) getHeight ();
-    const int colSpacing = 12, cellH = 13;
-    const int maxGlyphs = 320;   // hard CPU cap per frame
+    const int colSpacing = juce::jmax (12, getWidth() / 72), cellH = 13;
+    const int maxGlyphs = 480;   // hard CPU cap per frame
 
     const std::vector<std::string>& glyphs =
         rainKatakana ? katakanaGlyphs() : asciiGlyphs();
 
     g.setFont (rainFont);
+
+    // Per-column share of the global budget: no column may be starved by
+    // an earlier one claiming everything.
+    const int perCol = juce::jmax (1, maxGlyphs
+                                   / juce::jmax (1, (int) matrixCols.size ()));
 
     int drawn = 0;
     for (int c = 0; c < (int) matrixCols.size () && drawn < maxGlyphs; ++c)
@@ -2036,8 +2103,9 @@ void IAMDeafAudioProcessorEditor::drawMatrixRain (juce::Graphics& g)
             continue;
 
         const float x = (float) c * colSpacing;
+        int colDrawn = 0;
 
-        for (int k = 0; k < col.trailLen && drawn < maxGlyphs; ++k)
+        for (int k = 0; k < col.trailLen && colDrawn < perCol; ++k)
         {
             const float y = col.headY - (float) k * (float) cellH;
             if (y < -cellH || y > H + cellH)
@@ -2045,10 +2113,13 @@ void IAMDeafAudioProcessorEditor::drawMatrixRain (juce::Graphics& g)
 
             const float fade = 1.0f - (float) k / (float) juce::jmax (1, col.trailLen);
             const float alpha = 0.8f * fade * fade + 0.02f;
+            if (alpha < 0.05f)   // sub-visible tail: skip the draw call
+                continue;
 
             g.setColour (juce::Colour (0xFFE040FB).withAlpha (alpha));
             g.drawText (juce::String::fromUTF8 (glyphs[(size_t) col.chars[(size_t) k]].c_str ()),
                         (int) x, (int) y, colSpacing, cellH, juce::Justification::centred);
+            ++colDrawn;
             ++drawn;
         }
     }
@@ -2265,22 +2336,44 @@ void IAMDeafAudioProcessorEditor::timerCallback()
 
         // ---- Timebase follower ----
         // Free-scroll: the display right edge follows the audio write head.
-        // SC Sync: the right edge locks so the newest transient sits 25% from
-        // the left; falls back to free-scroll without a recent transient.
+        // SC Sync: phase-anchored lock. The anchor S = (head - trigger),
+        // offset so the newest transient sits 25% from the left, is computed
+        // once when Sync turns on and then HELD - the view scrolls smoothly
+        // at a fixed phase instead of teleporting on every transient (the
+        // old per-transient re-anchor jumped a whole beat per hit, which
+        // read as a glitch). S only glides to a new value when the lock goes
+        // stale (> half a window); toggling Sync off drops the anchor.
         const bool syncOn = getParamValue (IAMDeafAudioProcessor::scopeSyncID) >= 0.5f;
-        const double ringLen = (double) audioProcessor.getScopeRingLength ();
 
-        double rightTarget = (double) head;
-        if (syncOn && scTriggerAbs >= 0
-            && (double) (head - scTriggerAbs) < ringLen * 0.9)
-            rightTarget = (double) scTriggerAbs + 0.75 * (double) displayWindow;
+        if (!syncOn)
+        {
+            syncAnchorValid = false;
+        }
+        else if (scTriggerAbs >= 0)
+        {
+            const double desiredS = (double) (head - scTriggerAbs)
+                                  - 0.75 * (double) displayWindow;
+
+            if (!syncAnchorValid)
+            {
+                syncAnchorS = desiredS;
+                syncAnchorValid = true;
+            }
+            else if (std::abs (desiredS - syncAnchorS) > 0.5 * (double) displayWindow)
+            {
+                syncAnchorS += (desiredS - syncAnchorS) * 0.08;   // stale: glide
+            }
+        }
+
+        const double rightTarget = syncAnchorValid ? (double) head - syncAnchorS
+                                                   : (double) head;
 
         // Snap on big jumps (first frame, sample-rate change, long stalls).
-        // Sync locks with a snappier time constant, free-scroll glides.
+        // While synced the anchor glides, so no hard snap is needed.
         const double tau = syncOn ? 0.015 : 0.030;
         const double alpha = 1.0 - std::exp (-dtSmoothed / tau);
 
-        if (!dispInit || std::abs (rightTarget - dispTotal) > 16384.0)
+        if (!dispInit || (!syncOn && std::abs (rightTarget - dispTotal) > 16384.0))
         {
             dispTotal = rightTarget;
             dispInit = true;

@@ -112,6 +112,9 @@ public:
     float getGainReductionDb() const { return grDb.load(); }
     bool isSidechainActive() const { return scActive.load(); }
 
+    // True while the tail-cut flash window is open (scope "TC" chip).
+    bool isTailCutIndicating() const { return monoSamples.load() < tailCutFlashUntil.load(); }
+
     // Maps a ratio parameter value (0..1000) to a real ratio (1 .. inf).
     static float ratioFromParam (float v);
     static juce::String ratioText (float v);
@@ -149,6 +152,12 @@ private:
 
     std::atomic<float> grDb { 0.0f };
     std::atomic<bool> scActive { false };
+
+    // Tail-cut flash diagnostic: monotonic sample position + flash deadline,
+    // so the scope can light a "TC" chip for ~400 ms after each force release.
+    std::atomic<int64_t> monoSamples { 0 };
+    std::atomic<int64_t> tailCutFlashUntil { 0 };
+    std::atomic<uint64_t> lastSeenForceCount { 0 };
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (IAMDeafAudioProcessor)
 };
