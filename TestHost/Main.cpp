@@ -821,10 +821,11 @@ namespace
         check ((tailFlags  & 0x02) != 0,
                "tail cut flag reaches the preview shading");
 
-        // ---- Case 4: tempo prediction (right-to-left cut) + offset ----
-        // Periodic hits: hit 1 measures the duration, hit 2 gets the
-        // predicted cut TailCut ms BEFORE its predicted end. The offset
-        // arrows shift that boundary in ms steps.
+        // ---- Case 4: tempo prediction (next-onset basis) + offset ----
+        // Periodic hits on a 4-block period (hits 0-1, 4-5, 8-9): the
+        // onset interval is measured at hit 2, so hit 2's tail is cut
+        // TailCut ms before the PREDICTED onset of hit 3. The offset
+        // shifts that predicted timeline in ms steps.
         auto runPattern = [&] (float tailCutMs, float offsetMs)
             -> std::pair<double, double>
         {
@@ -847,44 +848,41 @@ namespace
 
             juce::MidiBuffer midi;
             juce::AudioBuffer<float> buf (4, blockSize);
-            double block4Rms = 0.0, first40Rms = 0.0;
+            double gapRms = 0.0, gapHeadRms = 0.0;
 
-            for (int b = 0; b < numBlocks; ++b)
+            for (int b = 0; b < 12; ++b)
             {
                 buf.clear();
                 fillSine (buf, { 0, 1 }, 0.0316f, 440.0);
-                if (b < 2 || (b >= 3 && b < 5))       // hit 1: 0-1, hit 2: 3-4
+                if ((b % 4) < 2)                       // hits: 0-1 / 4-5 / 8-9
                     fillSine (buf, { 2, 3 }, 0.5f, 440.0);
 
                 inst.processBlock (buf, midi);
 
-                if (b == 4)
-                    block4Rms = rmsDbOf (buf.getReadPointer (0), blockSize);
-                if (b == 3)
-                    first40Rms = rmsDbOf (buf.getReadPointer (0),
-                                          (int) (0.04 * testSampleRate));
+                if (b == 7)                            // gap after the cut
+                    gapRms = rmsDbOf (buf.getReadPointer (0), blockSize);
+                if (b == 6)                            // gap head: offset probe
+                    gapHeadRms = rmsDbOf (buf.getReadPointer (0), blockSize);
             }
 
-            return { block4Rms, first40Rms };
+            return { gapRms, gapHeadRms };
         };
 
-        const auto predOn   = runPattern (200.0f, 0.0f);
-        const auto predOff  = runPattern (0.0f,   0.0f);
-        const auto offNeg   = runPattern (200.0f, -100.0f);
+        const auto predOn  = runPattern (150.0f, 0.0f);
+        const auto predOff = runPattern (0.0f,   0.0f);
+        const auto offPlus = runPattern (150.0f, 100.0f);
 
-        std::printf ("  predicted hit2 late, cut on : %6.2f dBFS\n", predOn.first);
-        std::printf ("  predicted hit2 late, cut off: %6.2f dBFS\n", predOff.first);
-        std::printf ("  hit2 first 40 ms, off 0/-100 : %6.2f / %6.2f dBFS\n",
-                     predOn.second, offNeg.second);
+        std::printf ("  gap after predicted cut, on : %6.2f dBFS\n", predOn.first);
+        std::printf ("  gap after predicted cut, off: %6.2f dBFS\n", predOff.first);
+        std::printf ("  gap head, offset 0 / +100   : %6.2f / %6.2f dBFS\n",
+                     predOn.second, offPlus.second);
 
         check (std::abs (inRms - predOn.first) < 0.5,
-               "prediction cuts hit 2 before its predicted end");
+               "prediction releases the duck before the next onset");
         check (inRms - predOff.first > 7.0,
-               "without Tail Cut hit 2 stays ducked to the end");
-        check (offNeg.second - predOn.second > 3.0,
-               "offset -100 ms moves the cut 100 ms earlier");
-        check (inRms - predOn.second > 5.0,
-               "offset 0 keeps the duck over hit 2's first 40 ms");
+               "without Tail Cut the duck bleeds into the next onset");
+        check (predOn.second - offPlus.second > 5.0,
+               "offset +100 ms delays the cut into the gap head");
     }
 
     //==============================================================================

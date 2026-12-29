@@ -602,8 +602,6 @@ IAMDeafAudioProcessorEditor::IAMDeafAudioProcessorEditor (IAMDeafAudioProcessor&
       measureBtn ("Measure"),
       alignBtn ("Align"),
       matrixBtn ("Matrix"),
-      btnTailBack ("◀"),
-      btnTailFwd  ("▶"),
       scStatusLabel()
 {
     setSize (820, 600);
@@ -653,16 +651,50 @@ IAMDeafAudioProcessorEditor::IAMDeafAudioProcessorEditor (IAMDeafAudioProcessor&
         f->setValueNotifyingHost (f->convertTo0to1 (v));
         f->endChangeGesture ();
     };
+    // Real arrow glyphs from explicit UTF-8 bytes: the literals previously
+    // got mangled by the compiler's code page (mojibake boxes).
+    btnTailBack.setButtonText (juce::String::fromUTF8 ("\xE2\x97\x80"));  // left arrow
+    btnTailFwd.setButtonText  (juce::String::fromUTF8 ("\xE2\x96\xb6"));  // right arrow
     btnTailBack.onClick = [nudgeOffset] { nudgeOffset (-1); };
     btnTailFwd.onClick  = [nudgeOffset] { nudgeOffset (+1); };
-    btnTailBack.setTooltip ("Shift the predicted sample end 1 ms EARLIER (fine-tune the Tail Cut boundary).");
-    btnTailFwd.setTooltip  ("Shift the predicted sample end 1 ms LATER (fine-tune the Tail Cut boundary).");
+    btnTailBack.setTooltip ("Shift the predicted onset timeline 1 ms EARLIER (fine-tune the Tail Cut boundary).");
+    btnTailFwd.setTooltip  ("Shift the predicted onset timeline 1 ms LATER (fine-tune the Tail Cut boundary).");
 
     tailOffsetLabel.setFont (juce::Font (juce::FontOptions (9.0f)));
     tailOffsetLabel.setColour (juce::Label::textColourId, juce::Colours::grey);
+    tailOffsetLabel.setColour (juce::Label::textWhenEditingColourId, juce::Colours::white);
+    tailOffsetLabel.setColour (juce::Label::backgroundWhenEditingColourId,
+                               juce::Colour (0xFF1A1A1E));
     tailOffsetLabel.setJustificationType (juce::Justification::centredRight);
+    tailOffsetLabel.setEditable (true);
     tailOffsetLabel.setText ("+0 ms", juce::dontSendNotification);
-    tailOffsetLabel.setTooltip ("Predicted-end offset (ms): moves the Tail Cut boundary with the arrows.");
+    tailOffsetLabel.setTooltip ("Predicted-timeline offset (ms): type a value and press Enter, "
+                                "or use the arrows for 1 ms steps.");
+    tailOffsetLabel.onTextChange = [this]
+    {
+        if (offsetCommitting)
+            return;
+
+        juce::String t = tailOffsetLabel.getText ();
+        t = t.substring (0, t.length () - juce::jmin (3, t.length ()));  // strip " ms"
+        t = t.trim ();
+
+        const int v = juce::jlimit (-200, 200, t.getIntValue ());
+
+        auto* f = dynamic_cast<juce::AudioParameterFloat*>
+                  (apvts.getParameter (IAMDeafAudioProcessor::tailOffID));
+        if (f == nullptr)
+            return;
+
+        offsetCommitting = true;
+        f->beginChangeGesture ();
+        f->setValueNotifyingHost (f->convertTo0to1 ((float) v));
+        f->endChangeGesture ();
+        vcLastOffset = v;
+        tailOffsetLabel.setText ((v > 0 ? "+" : "") + juce::String (v) + " ms",
+                                 juce::dontSendNotification);
+        offsetCommitting = false;
+    };
 
     knobTail.setTooltip ("Tail Cut: duck ends X ms BEFORE the predicted sample end (measured from your loop's hit timing); falls back to the after-end cap until history exists.");
     knobFront.setTooltip ("Front Cut: max hold per engagement - ducking never stays engaged longer than this (0 = off). Re-arms when the level drops below threshold.");
@@ -905,7 +937,7 @@ void IAMDeafAudioProcessorEditor::updateViewControls()
 
     // Offset readout only on change.
     const int offNow = (int) std::lround (getParamValue (IAMDeafAudioProcessor::tailOffID));
-    if (offNow != vcLastOffset)
+    if (offNow != vcLastOffset && !tailOffsetLabel.hasKeyboardFocus (false))
     {
         vcLastOffset = offNow;
         tailOffsetLabel.setText ((offNow > 0 ? "+" : "") + juce::String (offNow) + " ms",
@@ -943,8 +975,8 @@ void IAMDeafAudioProcessorEditor::resized()
     knobFront.setBounds   (132, 176, 52, 76);
     knobTail.setBounds    (188, 176, 52, 76);
 
-    // Predicted-end fine-tune strip: readout + 1 ms step arrows.
-    tailOffsetLabel.setBounds (140, 252, 44, 18);
+    // Predicted-timeline fine-tune strip: writable offset + 1 ms arrows.
+    tailOffsetLabel.setBounds (120, 252, 62, 18);
     btnTailBack.setBounds     (186, 252, 26, 18);
     btnTailFwd.setBounds      (214, 252, 26, 18);
 

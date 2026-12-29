@@ -47,7 +47,7 @@ cmake --build build --config Release --target TestHost
 ```
 
 It prints one line per check and exits `0` when everything passes
-(`54 / 54 checks passed`). Coverage:
+(`53 / 53 checks passed`). Coverage:
 
 | Test | Verifies |
 |------|----------|

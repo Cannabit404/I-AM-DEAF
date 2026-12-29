@@ -242,6 +242,7 @@ private:
     juce::Label scStatusLabel;
     juce::Label tailOffsetLabel;
     int vcLastOffset = 0;
+    bool offsetCommitting = false;
 
     // Bindings for the boolean ToggleButton parameters (must outlive the editor).
     std::unique_ptr<juce::AudioProcessorValueTreeState::ButtonAttachment>

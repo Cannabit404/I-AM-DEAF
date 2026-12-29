@@ -72,9 +72,9 @@ struct DuckingEngine
     // Cut boundary lands TailCut ms BEFORE - the cut runs right-to-left.
     int64_t lastOnsetSample = -1;
     int64_t prevOnsetSample = -1;
-    std::array<int64_t, 16> hitDurs {};
-    int     hitDurCount    = 0;
-    int64_t medianHitDur   = -1;
+    std::array<int64_t, 16> onsetInts {};
+    int     onsetIntCount  = 0;
+    int64_t medianOnsetInt = -1;
 
     void reset()
     {
@@ -95,30 +95,31 @@ struct DuckingEngine
         forceSafety = false;
         lastOnsetSample = -1;
         prevOnsetSample = -1;
-        hitDurCount = 0;
-        medianHitDur = -1;
+        onsetIntCount = 0;
+        medianOnsetInt = -1;
     }
 
-    // Records one completed hit's duration and refreshes the median.
-    void pushHitDur (int64_t d)
+    // Records one onset-to-onset interval and refreshes the median. The
+    // median interval is the beat period the Tail Cut prediction trusts.
+    void pushOnsetInt (int64_t i)
     {
-        if (d <= 0)
+        if (i <= 0)
             return;
 
-        if (hitDurCount < (int) hitDurs.size ())
-            hitDurs[(size_t) hitDurCount++] = d;
+        if (onsetIntCount < (int) onsetInts.size ())
+            onsetInts[(size_t) onsetIntCount++] = i;
         else
         {
-            for (size_t i = 1; i < hitDurs.size (); ++i)
-                hitDurs[i - 1] = hitDurs[i];
-            hitDurs[hitDurs.size () - 1] = d;
+            for (size_t k = 1; k < onsetInts.size (); ++k)
+                onsetInts[k - 1] = onsetInts[k];
+            onsetInts[onsetInts.size () - 1] = i;
         }
 
         std::array<int64_t, 16> sorted {};
-        for (int i = 0; i < hitDurCount; ++i)
-            sorted[(size_t) i] = hitDurs[(size_t) i];
-        std::sort (sorted.begin (), sorted.begin () + hitDurCount);
-        medianHitDur = sorted[(size_t) (hitDurCount / 2)];
+        for (int k = 0; k < onsetIntCount; ++k)
+            sorted[(size_t) k] = onsetInts[(size_t) k];
+        std::sort (sorted.begin (), sorted.begin () + onsetIntCount);
+        medianOnsetInt = sorted[(size_t) (onsetIntCount / 2)];
     }
 
     //--------------------------------------------------------------------------
@@ -307,6 +308,13 @@ struct DuckingEngine
                     {
                         releaseStartSample = -1;
 
+                        // Interval to THIS onset = now - previous onset
+                        // (lastOnsetSample is still the previous one here;
+                        // shifting prev/last first would lag the ring by one
+                        // onset and leave the safety gate blind).
+                        if (lastOnsetSample >= 0)
+                            pushOnsetInt (sampleCounter - lastOnsetSample);
+
                         prevOnsetSample = lastOnsetSample;
                         lastOnsetSample = sampleCounter;   // hit start
 
@@ -324,10 +332,17 @@ struct DuckingEngine
                         // onset - then the predicted right-to-left cut
                         // already prevents the bleed and no safety release
                         // is needed.
-                        if (safety && medianHitDur > 0 && prevOnsetSample >= 0)
+                        // Trust the prediction for gating the safety release
+                        // only when this onset is actually loud enough to
+                        // duck again (a quiet onset is not a new hit - the
+                        // old duck must still be cut, case: quiet beat
+                        // after a loud one).
+                        const float thrLin = decibelsToLinear (thresholdDb);
+                        if (safety && medianOnsetInt > 0 && prevOnsetSample >= 0
+                            && std::max (std::abs (tl), std::abs (tr)) > thrLin)
                         {
                             const int64_t prevUnity =
-                                prevOnsetSample + medianHitDur
+                                prevOnsetSample + medianOnsetInt
                                 + (int64_t) (tailOffsetMs * 0.001 * sampleRate)
                                 - tailCutSamples - glideSamples;
                             if (prevUnity <= sampleCounter)
@@ -348,25 +363,33 @@ struct DuckingEngine
                             forcedGainDb = 0.0f;
                             forceSafety = false;
                         }
+
+                        // A new hit starts a fresh ducking event: the
+                        // previous event's unity latch must not survive it,
+                        // otherwise a tight loop with a slow release would
+                        // never duck again after the first cut. (A sustained
+                        // drone has no onset transitions, so its latch
+                        // still holds.)
+                        tailCutLatched = false;
+                        latchedBy = 0;
                     }
                 }
                 else if (releaseStartSample < 0)
-                {
                     releaseStartSample = sampleCounter;
-
-                    // Hit ended: record its duration for the prediction.
-                    if (tailCutMs > 0.0f && lastOnsetSample >= 0)
-                        pushHitDur (releaseStartSample - lastOnsetSample);
-                }
                 rawWasActive = rawActive;
 
-                // Tempo prediction: predicted sample end = last onset +
-                // median hit duration + manual offset. The Tail Cut boundary
-                // lands TailCut ms (+ 8 ms glide) BEFORE that end - the cut
-                // runs right-to-left into the sample.
+                // Tempo prediction: predicted NEXT onset = last onset +
+                // median onset interval + manual offset (the offset shifts
+                // the whole predicted timeline). The Tail Cut boundary
+                // lands TailCut ms (+ glide) BEFORE that onset - the cut
+                // runs right-to-left from the next beat's start, so the
+                // region [cut, nextOnset) plays unducked (when the knob
+                // exceeds the gap, the cut falls inside the sample body:
+                // the effective sample length shrinks from behind, like
+                // dragging a clip's end marker left).
                 int64_t predEnd = -1;
-                if (tailCutMs > 0.0f && lastOnsetSample >= 0 && medianHitDur > 0)
-                    predEnd = lastOnsetSample + medianHitDur
+                if (tailCutMs > 0.0f && lastOnsetSample >= 0 && medianOnsetInt > 0)
+                    predEnd = lastOnsetSample + medianOnsetInt
                             + (int64_t) (tailOffsetMs * 0.001 * sampleRate);
 
                 const int64_t predForceAt  = predEnd - tailCutSamples - glideSamples;
@@ -402,10 +425,15 @@ struct DuckingEngine
                                    * (forceSafety ? safetyCoef : forceCoef);
                     if (std::abs (forcedGainDb) < 0.01f)
                     {
-                        forcedGainDb   = 0.0f;
-                        forceActive    = false;
-                        forceSafety    = false;
-                        tailCutLatched = true;
+                        forcedGainDb = 0.0f;
+                        forceActive  = false;
+                        forceSafety  = false;
+
+                        // The safety release is a one-shot cut at the onset -
+                        // no unity hold: a loud new hit must duck again right
+                        // away. Budget cuts (front/tail) hold unity until the
+                        // engagement ends or the next onset arrives.
+                        tailCutLatched = (forceSource != 3);
                         latchedBy      = forceSource;
                     }
                     gainDb = forcedGainDb;
