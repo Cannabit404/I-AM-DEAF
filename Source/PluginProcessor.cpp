@@ -54,6 +54,9 @@ IAMDeafAudioProcessor::IAMDeafAudioProcessor()
                  std::make_unique<juce::AudioParameterFloat> (
                      juce::ParameterID { outputID, 1 }, "Output",
                      juce::NormalisableRange<float> (-24.0f, 24.0f, 0.1f), 0.0f),
+                 std::make_unique<juce::AudioParameterFloat> (
+                     juce::ParameterID { tailCutID, 1 }, "Tail Cut",
+                     juce::NormalisableRange<float> (0.0f, 2000.0f, 1.0f), 0.0f),
                  std::make_unique<juce::AudioParameterBool> (
                      juce::ParameterID { bypassID, 1 }, "Bypass", false),
                  // ---- Scope view state ----
@@ -296,6 +299,7 @@ void IAMDeafAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce
     duckEngine.outputDb        = outputDb;
     duckEngine.bypass          = bypass;
     duckEngine.scAvailable     = scConnected;
+    duckEngine.tailCutMs       = *apvts.getRawParameterValue (tailCutID);
 
     duckEngine.processSpan (mainIn.getReadPointer (0), mainIn.getReadPointer (1),
                             scL, scR, numSamples,

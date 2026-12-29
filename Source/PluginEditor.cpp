@@ -495,6 +495,9 @@ IAMDeafAudioProcessorEditor::IAMDeafAudioProcessorEditor (IAMDeafAudioProcessor&
                   [](float v) { return juce::String (v, 1) + " ms"; }),
       knobRelease (apvts, IAMDeafAudioProcessor::releaseID, "Release", 120.0f,
                    [](float v) { return juce::String (v, 0) + " ms"; }),
+      knobTail (apvts, IAMDeafAudioProcessor::tailCutID, "Tail Cut", 0.0f,
+                [](float v) { return v < 0.5f ? juce::String ("off")
+                                              : juce::String (v, 0) + " ms"; }),
       knobMix (apvts, IAMDeafAudioProcessor::mixID, "Mix", 100.0f,
                [](float v) { return juce::String (v, 0) + " %"; }),
       knobOutput (apvts, IAMDeafAudioProcessor::outputID, "Output", 0.0f,
@@ -513,12 +516,16 @@ IAMDeafAudioProcessorEditor::IAMDeafAudioProcessorEditor (IAMDeafAudioProcessor&
       pauseBtn ("Pause"),
       stackBtn ("Stack"),
       syncBtn ("Sync"),
+      measureBtn ("Measure"),
+      alignBtn ("Align"),
       scStatusLabel()
 {
     setSize (820, 600);
     setResizable (true, true);
     setResizeLimits (820, 600, 1600, 1100);
     setLookAndFeel (&deafLookAndFeel);
+
+    tooltipWindow = std::make_unique<juce::TooltipWindow> (this);
 
     // The scope buffers are sized by the timer/pipeline on the first tick.
 
@@ -528,6 +535,7 @@ IAMDeafAudioProcessorEditor::IAMDeafAudioProcessorEditor (IAMDeafAudioProcessor&
     addAndMakeVisible (detectionToggle);
     addAndMakeVisible (knobAttack);
     addAndMakeVisible (knobRelease);
+    addAndMakeVisible (knobTail);
     addAndMakeVisible (triggerToggle);
     addAndMakeVisible (filterOnBtn);
     addAndMakeVisible (knobHpf);
@@ -537,6 +545,8 @@ IAMDeafAudioProcessorEditor::IAMDeafAudioProcessorEditor (IAMDeafAudioProcessor&
 
     filterOnBtn.setButtonText ("Sidechain Filter");
     filterOnBtn.setClickingTogglesState (true);
+
+    knobTail.setTooltip ("Tail Cut: maximum ducking length per hit (0 = off). Long sidechain samples cannot hold the duck beyond this.");
 
     // ---- Right side ----
     addAndMakeVisible (viewToggle);
@@ -573,6 +583,8 @@ IAMDeafAudioProcessorEditor::IAMDeafAudioProcessorEditor (IAMDeafAudioProcessor&
     addAndMakeVisible (pauseBtn);
     addAndMakeVisible (stackBtn);
     addAndMakeVisible (syncBtn);
+    addAndMakeVisible (measureBtn);
+    addAndMakeVisible (alignBtn);
     addAndMakeVisible (windowCombo);
 
     // Pause freezes the scope AND enables inspection: wheel-zoom and drag-pan
@@ -598,6 +610,25 @@ IAMDeafAudioProcessorEditor::IAMDeafAudioProcessorEditor (IAMDeafAudioProcessor&
 
     syncBtn.setClickingTogglesState (true);
     syncBtn.setTooltip ("SC Sync: lock the scope timebase to sidechain transients (trigger view)");
+
+    alignBtn.setClickingTogglesState (true);
+    alignBtn.setTooltip ("Align: shift the main trace by the measured SC->Main latency so onsets line up at the trigger marker (display only)");
+    alignBtn.onClick = [this] { alignOn = alignBtn.getToggleState(); };
+
+    measureBtn.setTooltip ("Measure: collect 16 SC->Main latency samples and hold the median (click again to cancel)");
+    measureBtn.onClick = [this]
+    {
+        if (measureMode == 1)
+        {
+            measureMode = 0;              // cancel the collection
+        }
+        else
+        {
+            pendingLatency.clear ();
+            latencyValid = false;
+            measureMode = 1;              // start a fresh 16-pair pass
+        }
+    };
 
     for (int i = 0; i < numWindowPresets; ++i)
         windowCombo.addItem (windowPresets[i].name, i);
@@ -705,8 +736,9 @@ void IAMDeafAudioProcessorEditor::resized()
 
     detectionToggle.setBounds (20, 140, 220, 26);
 
-    knobAttack.setBounds  (20,  176, 105, 88);
-    knobRelease.setBounds (135, 176, 105, 88);
+    knobAttack.setBounds  (20,  176, 70, 88);
+    knobRelease.setBounds (95,  176, 70, 88);
+    knobTail.setBounds    (170, 176, 70, 88);
 
     triggerToggle.setBounds (20, 272, 220, 26);
 
@@ -719,9 +751,10 @@ void IAMDeafAudioProcessorEditor::resized()
     knobOutput.setBounds (135, 440, 105, 88);
 
     // ---- Right side ----
-    viewToggle.setBounds   (280, 20, 200, 30);
-    sourceToggle.setBounds (500, 20, juce::jmin (200, W - 520), 30);
-    syncBtn.setBounds      (708, 20, juce::jmin (100, W - 718), 30);
+    viewToggle.setBounds   (280, 20, 180, 30);
+    sourceToggle.setBounds (468, 20, 180, 30);
+    syncBtn.setBounds      (656, 20, 64, 30);
+    alignBtn.setBounds     (728, 20, 82, 30);
 
     splitBtn.setBounds   (280, 60, 110, 28);
     bypassBtn.setBounds  (400, 60, 110, 28);
@@ -732,16 +765,17 @@ void IAMDeafAudioProcessorEditor::resized()
     ampScaleToggle.setBounds (408,  92, 120, 24);
     windowCombo.setBounds   (536,  92, 110, 24);
     pauseBtn.setBounds      (654,  92,  70, 24);
-    stackBtn.setBounds      (730,  92,  80, 24);
+    measureBtn.setBounds    (730,  92,  80, 24);
 
-    // Trace toggles + status anchored to the bottom.
-    const int traceY = H - 90, traceH = 28, traceW = 81, gap = 6;
+    // Trace toggles + Stack + status anchored to the bottom.
+    const int traceY = H - 90, traceH = 28, traceW = 70, gap = 6;
     trMainSumBtn.setBounds (280 + (traceW + gap) * 0, traceY, traceW, traceH);
     trSideSumBtn.setBounds (280 + (traceW + gap) * 1, traceY, traceW, traceH);
     trMainLBtn.setBounds   (280 + (traceW + gap) * 2, traceY, traceW, traceH);
     trMainRBtn.setBounds   (280 + (traceW + gap) * 3, traceY, traceW, traceH);
     trSideLBtn.setBounds   (280 + (traceW + gap) * 4, traceY, traceW, traceH);
     trSideRBtn.setBounds   (280 + (traceW + gap) * 5, traceY, traceW, traceH);
+    stackBtn.setBounds     (280 + (traceW + gap) * 6, traceY, traceW, traceH);
 
     scStatusLabel.setBounds (280, H - 54, W - 310, 22);
 }
@@ -766,7 +800,7 @@ void IAMDeafAudioProcessorEditor::paint (juce::Graphics& g)
     g.setColour (juce::Colours::white.withAlpha (0.5f));
     g.setFont (juce::Font (juce::FontOptions (11.0f)));
     g.drawText ("View",   280, 6, 60, 12, juce::Justification::left);
-    g.drawText ("Source", 500, 6, 60, 12, juce::Justification::left);
+    g.drawText ("Source", 468, 6, 60, 12, juce::Justification::left);
     g.drawText ("Traces (Multi view)", 280, H - 104, 200, 12, juce::Justification::left);
 
     drawGainMeter (g, { 20, H - 62, 220, 24 });
@@ -937,10 +971,28 @@ void IAMDeafAudioProcessorEditor::drawScope (juce::Graphics& g, juce::Rectangle<
     // ---- Resample every visible trace to one column (pixel) ----
     std::vector<TraceColumns> cols (traces.size());
 
+    // Align: shift the MAIN trace's resampling origin by the measured SC->Main
+    // latency, so the onset lands exactly at the trigger marker. Display-only;
+    // the sidechain trace (and the grid) keep the unshifted timebase.
+    double alignShift = 0.0;
+    if (alignOn && !paused)
+    {
+        const bool haveLatency = (measureMode == 2) || latencyValid;
+        const double ms = (measureMode == 2) ? latencyFrozenMs : latencyMs;
+        if (haveLatency && ms > 0.0)
+            alignShift = ms * 0.001 * audioProcessor.getSampleRate ();
+    }
+
     if (haveData)
         for (size_t t = 0; t < traces.size(); ++t)
+        {
+            const double trStart = (traces[t].chL >= 2 && traces[t].chL <= 3)
+                                 ? startAbs + alignShift
+                                 : startAbs;
+
             fillTraceColumns (src, traces[t].chL, traces[t].chR, traces[t].sum,
-                              startAbs, nSamples, W, cols[t]);
+                              trStart, nSamples, W, cols[t]);
+        }
 
     // ---- Auto scale (global, or per lane in stack mode) ----
     if (haveData && !dBMode)
@@ -1221,14 +1273,31 @@ void IAMDeafAudioProcessorEditor::drawScope (juce::Graphics& g, juce::Rectangle<
                     juce::Justification::left);
     }
 
-    // SC Sync latency readout (SC transient -> main onset, median of recent)
-    if (!paused && getParamValue (IAMDeafAudioProcessor::scopeSyncID) >= 0.5f)
+    // Latency readout (visible while Sync is on or a Measure pass is active)
+    const bool syncOnView = getParamValue (IAMDeafAudioProcessor::scopeSyncID) >= 0.5f;
+
+    if (!paused && (syncOnView || measureMode != 0))
     {
         g.setColour (juce::Colours::white.withAlpha (0.45f));
         g.setFont (juce::Font (juce::FontOptions (10.0f)));
-        g.drawText (latencyValid ? ("SC -> Main: " + juce::String (latencyMs, 1) + " ms")
-                                 : "SC -> Main: measuring...",
-                    (int) (r.getX() + 8), (int) (r.getY() + 20), 220, 13,
+
+        juce::String line1;
+        if (measureMode == 1)
+            line1 = "SC -> Main: measuring... " + juce::String ((int) pendingLatency.size ()) + "/16";
+        else if (measureMode == 2)
+            line1 = "SC -> Main (held): " + juce::String (latencyFrozenMs, 1) + " ms";
+        else if (latencyValid)
+            line1 = "SC -> Main (total): " + juce::String (latencyMs, 1) + " ms";
+        else
+            line1 = "SC -> Main: waiting for trigger...";
+
+        const int smp = audioProcessor.getLatencySamples ();
+        const double pluginMs = (double) smp / audioProcessor.getSampleRate () * 1000.0;
+
+        g.drawText (line1, (int) (r.getX() + 8), (int) (r.getY() + 20), 240, 13,
+                    juce::Justification::left);
+        g.drawText ("Plugin: " + juce::String (pluginMs, 2) + " ms (" + juce::String (smp) + " smp)",
+                    (int) (r.getX() + 8), (int) (r.getY() + 33), 240, 13,
                     juce::Justification::left);
     }
 
@@ -1397,11 +1466,19 @@ double IAMDeafAudioProcessorEditor::windowPresetSeconds (int presetIndex) const
 double IAMDeafAudioProcessorEditor::effectiveBpm() const
 {
     // While paused the tempo frozen at pause time wins, so beat-based window
-    // sizes cannot jump when the live transport changes or stops.
+    // sizes cannot jump when the live transport changes or stops. The latched
+    // BPM covers hosts whose playhead info degrades on stop (that flicker
+    // used to make the beat grid wobble while the waveform sat still).
     if (paused && frozenBpm.hasValue())
         return *frozenBpm;
 
-    return hostBpm.hasValue() ? *hostBpm : 120.0;
+    if (hostBpm.hasValue())
+        return *hostBpm;
+
+    if (latchedBpm > 1.0)
+        return latchedBpm;
+
+    return 120.0;
 }
 
 int IAMDeafAudioProcessorEditor::currentWindowSamples() const
@@ -1539,7 +1616,7 @@ void IAMDeafAudioProcessorEditor::runPreview()
     const double sr = audioProcessor.getSampleRate();
 
     // Re-render only when a relevant setting changed.
-    std::array<float, 13> now{};
+    std::array<float, 14> now{};
     now[0]  = getParamValue (IAMDeafAudioProcessor::thresholdID);
     now[1]  = getParamValue (IAMDeafAudioProcessor::ratioID);
     now[2]  = getParamValue (IAMDeafAudioProcessor::attackID);
@@ -1553,6 +1630,7 @@ void IAMDeafAudioProcessorEditor::runPreview()
     now[10] = getParamValue (IAMDeafAudioProcessor::outputID);
     now[11] = getParamValue (IAMDeafAudioProcessor::bypassID);
     now[12] = audioProcessor.isSidechainActive() ? 1.0f : 0.0f;
+    now[13] = getParamValue (IAMDeafAudioProcessor::tailCutID);
 
     if (previewCacheValid && previewSrCache == sr
         && std::equal (now.begin(), now.end(), previewParamCache.begin()))
@@ -1589,6 +1667,7 @@ void IAMDeafAudioProcessorEditor::runPreview()
     eng.outputDb        = now[10];
     eng.bypass          = now[11] >= 0.5f;
     eng.scAvailable     = now[12] >= 0.5f;
+    eng.tailCutMs       = now[13];
 
     eng.processSpan (dryL, dryR, scL, scR, frozenLen,
                      previewOutL.data(), previewOutR.data(),
@@ -1711,7 +1790,10 @@ void IAMDeafAudioProcessorEditor::timerCallback()
         if (auto info = ph->getPosition())
         {
             if (auto bpm = info->getBpm())
+            {
                 hostBpm = *bpm;
+                latchedBpm = *bpm;   // once seen, the tempo never "un-sees" itself
+            }
             hostPlaying = info->getIsPlaying();
         }
 
@@ -1733,6 +1815,10 @@ void IAMDeafAudioProcessorEditor::timerCallback()
 
         // ---- SC Sync event bookkeeping ----
         const int64_t head = audioProcessor.getScopeTotalWritten ();
+
+        // Stopped transport with a static write head: hold the picture
+        // exactly instead of integrating tiny follower deltas.
+        const bool headStatic = (head == prevHeadSeen) && !hostPlaying;
 
         if (head < prevHeadSeen)   // prepareToPlay reset the counters
         {
@@ -1763,7 +1849,7 @@ void IAMDeafAudioProcessorEditor::timerCallback()
                 && onPos - latencyTriggerAbs < (int64_t) (0.1 * audioProcessor.getSampleRate ()))
             {
                 pendingLatency.push_back (onPos - latencyTriggerAbs);
-                if (pendingLatency.size () > 8)
+                if (pendingLatency.size () > 16)
                     pendingLatency.erase (pendingLatency.begin ());
 
                 latencyTriggerAbs = -1;   // consumed by this onset
@@ -1773,6 +1859,13 @@ void IAMDeafAudioProcessorEditor::timerCallback()
                 latencyMs = (double) sorted[sorted.size () / 2]
                           / audioProcessor.getSampleRate () * 1000.0;
                 latencyValid = true;
+
+                // The Measure button holds its result once 16 pairs arrived.
+                if (measureMode == 1 && pendingLatency.size () >= 16)
+                {
+                    latencyFrozenMs = latencyMs;
+                    measureMode = 2;
+                }
             }
         }
 
@@ -1798,7 +1891,7 @@ void IAMDeafAudioProcessorEditor::timerCallback()
             dispTotal = rightTarget;
             dispInit = true;
         }
-        else
+        else if (!headStatic)
         {
             dispTotal += (rightTarget - dispTotal) * alpha;
         }

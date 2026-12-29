@@ -12,7 +12,7 @@ class IAMDeafAudioProcessor;
 
 //==============================================================================
 // A big rotary knob bound to an AudioProcessorValueTreeState float parameter.
-class Knob : public juce::Component
+class Knob : public juce::Component, public juce::SettableTooltipClient
 {
 public:
     Knob (juce::AudioProcessorValueTreeState& vts,
@@ -110,6 +110,9 @@ private:
     IAMDeafAudioProcessor& audioProcessor;
     juce::AudioProcessorValueTreeState& apvts;
 
+    // Hover pop-ups for setTooltip() on knobs/buttons (single instance).
+    std::unique_ptr<juce::TooltipWindow> tooltipWindow;
+
     // ---- Display state ----
     int displayWindow = 8192;   // samples in the current live time window
     float autoScale = 1.0f;     // peak-normalisation factor (Auto amp scale)
@@ -132,8 +135,12 @@ private:
     int64_t scTriggerAbs = -1;        // newest transient (keeps the sync lock)
     int64_t latencyTriggerAbs = -1;   // newest transient awaiting onset pairing
     std::vector<int64_t> pendingLatency; // recent SC->onset deltas in samples
-    double latencyMs = 0.0;
+    double latencyMs = 0.0;           // rolling median (live)
     bool latencyValid = false;
+    int measureMode = 0;              // 0 = off, 1 = collecting, 2 = frozen result
+    double latencyFrozenMs = 0.0;     // median held by the Measure button
+    bool alignOn = false;             // display-only: shift main trace by latency
+    double latchedBpm = 0.0;          // last tempo ever reported by the host
 
     // Editor-side mirror of the processor's scope ring (six planes:
     // dryL, dryR, outL, outR, scL, scR). Only the incremental copy touches
@@ -164,7 +171,7 @@ private:
     // passed through DuckingEngine with the CURRENT settings.
     std::vector<float> previewOutL, previewOutR, previewTrigL, previewTrigR, previewGainDb;
     bool previewValid = false;
-    std::array<float, 13> previewParamCache{};
+    std::array<float, 14> previewParamCache{};
     double previewSrCache = 0.0;
     bool previewCacheValid = false;
 
@@ -176,7 +183,7 @@ private:
 
     // ---- Controls ----
     Knob knobThreshold, knobRatio, knobAttack;
-    Knob knobRelease, knobMix, knobOutput;
+    Knob knobRelease, knobTail, knobMix, knobOutput;
     Knob knobHpf, knobLpf;
     SegToggle viewToggle, sourceToggle, detectionToggle, triggerToggle;
     SegToggle gridToggle, ampScaleToggle;
@@ -184,7 +191,7 @@ private:
     juce::TextButton splitBtn, bypassBtn, filterOnBtn;
     juce::TextButton trMainSumBtn, trSideSumBtn;
     juce::TextButton trMainLBtn, trMainRBtn, trSideLBtn, trSideRBtn;
-    juce::TextButton presetsBtn, pauseBtn, stackBtn, syncBtn;
+    juce::TextButton presetsBtn, pauseBtn, stackBtn, syncBtn, measureBtn, alignBtn;
     juce::ComboBox windowCombo;
     juce::Label scStatusLabel;
 

@@ -30,6 +30,9 @@ struct DuckingEngine
     float  outputDb    = 0.0f;
     bool   bypass      = false;
     bool   scAvailable = false;       // sidechain bus is connected
+    float  tailCutMs   = 0.0f;        // > 0: ducking is force-released after
+                                      // this many ms from its start, even if
+                                      // the sidechain stays loud (0 = off)
 
     //--------------------------------------------------------------------------
     // State
@@ -39,12 +42,24 @@ struct DuckingEngine
     float env[2]      = { 0.0f, 0.0f };
     float lastGainDb  = 0.0f;         // ducking gain (<= 0) of the last sample
 
+    // Tail-cut state (only used when tailCutMs > 0)
+    int64_t sampleCounter  = 0;
+    int64_t tailStartSample = -1;     // sample when the current ducking event started
+    bool    forceActive    = false;   // mid forced-release glide
+    bool    tailLatched    = false;   // event cut; no re-duck until trigger drops
+    float   forcedGainDb   = 0.0f;
+
     void reset()
     {
         hpfZ[0] = hpfZ[1] = lpfZ[0] = lpfZ[1] = 0.0f;
         prevScX[0] = prevScX[1] = 0.0f;
         env[0] = env[1] = 0.0f;
         lastGainDb = 0.0f;
+        sampleCounter = 0;
+        tailStartSample = -1;
+        forceActive = false;
+        tailLatched = false;
+        forcedGainDb = 0.0f;
     }
 
     //--------------------------------------------------------------------------
@@ -109,8 +124,15 @@ struct DuckingEngine
         const float aHpf    = filterOn ? (1.0f - lpfCoeff (hpfHz, sampleRate)) : 1.0f;
         const bool  triggerFiltered = ! internalTrigger && triggerL != nullptr;
 
+        // Tail-cut force-release glide: ~8 ms to unity (click-free).
+        const float forceCoef = 1.0f - std::exp (-1.0f / (float) (0.008 * sampleRate));
+        const int64_t tailCutSamples =
+            (int64_t) (tailCutMs * 0.001 * sampleRate);
+
         for (int i = 0; i < numSamples; ++i)
         {
+            ++sampleCounter;
+
             if (triggerL == nullptr)
             {
                 // No trigger source: dry signal with output trim only.
@@ -167,7 +189,49 @@ struct DuckingEngine
             }
 
             // Mix: 0% = no ducking, 100% = full ducking.
-            const float gainDb = mix * targetDb;
+            float gainDb = mix * targetDb;
+
+            // ---- Tail cut: cap the ducking event ----
+            // Budget starts when the trigger first exceeds the threshold. When
+            // it runs out, the gain glides to unity (~8 ms) even if the
+            // sidechain is still loud, and stays cut until the trigger drops
+            // below threshold again (no re-duck pumping on sustained signals).
+            if (tailCutMs > 0.0f)
+            {
+                if (levelDb <= thresholdDb)
+                {
+                    tailLatched = false;
+                    tailStartSample = -1;
+                }
+                else if (!forceActive && !tailLatched && tailStartSample < 0)
+                {
+                    tailStartSample = sampleCounter;
+                }
+
+                if (!forceActive && tailStartSample >= 0 && !tailLatched
+                    && sampleCounter - tailStartSample >= tailCutSamples)
+                {
+                    forceActive  = true;
+                    forcedGainDb = gainDb;   // glide from the current gain
+                }
+
+                if (forceActive)
+                {
+                    forcedGainDb += (0.0f - forcedGainDb) * forceCoef;
+                    if (std::abs (forcedGainDb) < 0.01f)
+                    {
+                        forcedGainDb = 0.0f;
+                        forceActive  = false;
+                        tailLatched  = true;
+                    }
+                    gainDb = forcedGainDb;
+                }
+                else if (tailLatched)
+                {
+                    gainDb = 0.0f;   // event is cut until the trigger ends
+                }
+            }
+
             lastGainDb = gainDb;
 
             // ---- Apply gain + output trim to the main signal ----

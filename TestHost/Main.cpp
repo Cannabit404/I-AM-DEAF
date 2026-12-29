@@ -11,6 +11,7 @@
       Test D  Output trim with no trigger source
       Test E  SC HPF/LPF filtering shapes the sidechain detector
       Test F  offline DuckingEngine reproduces the real-time DSP exactly
+      Test G  Tail Cut force-releases the duck on sustained sidechains
 
     Run:  TestHost.exe [path\to\I Am Deaf.vst3]
 */
@@ -94,6 +95,7 @@ namespace
     const juce::NormalisableRange<float> lpfRange       (1000.0f, 16000.0f, 1.0f, 0.4f);
     const juce::NormalisableRange<float> mixRange       (0.0f, 100.0f, 0.1f);
     const juce::NormalisableRange<float> outputRange    (-24.0f, 24.0f, 0.1f);
+    const juce::NormalisableRange<float> tailCutRange   (0.0f, 2000.0f, 1.0f);
 
     // The processor overrides getBypassParameter(), so the VST3 wrapper does
     // NOT add its own 'byps' bool - the plugin's "Bypass" (hashed id) is the
@@ -147,6 +149,7 @@ namespace
         else if (name == "SC LPF")     normalised = lpfRange.convertTo0to1 (actualValue);
         else if (name == "Mix")        normalised = mixRange.convertTo0to1 (actualValue);
         else if (name == "Output")     normalised = outputRange.convertTo0to1 (actualValue);
+        else if (name == "Tail Cut")   normalised = tailCutRange.convertTo0to1 (actualValue);
         else if (name == "Filter On" || name == "Bypass")
             normalised = actualValue > 0.5f ? 1.0f : 0.0f;
         else
@@ -650,6 +653,66 @@ namespace
     }
 
     //==============================================================================
+    // Test G: tail cut.
+    //
+    // With Tail Cut active, ducking is force-released once the budget from
+    // the event's start ran out - even while the sidechain stays loud, so a
+    // long sample cannot hold the duck. Without it, a sustained sidechain
+    // holds the duck indefinitely (the release phase never begins).
+
+    void testTailCut (juce::AudioPluginInstance& inst)
+    {
+        section ("Test G: tail cut limits the ducking event");
+
+        constexpr int numBlocks = 5;   // ~466 ms at 44.1 kHz
+
+        // Feeds a sustained loud sidechain and returns the last block's RMS
+        // (comfortably past budget + glide for any Tail Cut <= 200 ms).
+        auto sustainedRms = [&] (float tailCutMs) -> double
+        {
+            inst.releaseResources();
+            inst.prepareToPlay (testSampleRate, blockSize);
+
+            setParam (inst, "Trigger",   0.0f);    // Sidechain
+            setParam (inst, "Threshold", -24.0f);
+            setParam (inst, "Ratio",     200.0f);
+            setParam (inst, "Detection", 1.0f);    // RMS
+            setParam (inst, "Filter On", 0.0f);
+            setParam (inst, "Attack",    3.0f);
+            setParam (inst, "Release",   1000.0f); // slow: without cut the duck holds
+            setParam (inst, "Mix",       100.0f);
+            setParam (inst, "Output",    0.0f);
+            setParam (inst, "Bypass",    0.0f);
+            setParam (inst, "Tail Cut",  tailCutMs);
+
+            juce::MidiBuffer midi;
+            juce::AudioBuffer<float> buf (4, blockSize);
+
+            for (int b = 0; b < numBlocks; ++b)
+            {
+                buf.clear();
+                fillSine (buf, { 0, 1 }, 0.0316f, 440.0); // quiet main (-33 dBFS RMS)
+                fillSine (buf, { 2, 3 }, 0.5f, 440.0);    // sustained loud sidechain
+                inst.processBlock (buf, midi);
+            }
+
+            return rmsDbOf (buf.getReadPointer (0), blockSize);
+        };
+
+        const double inRms     = -33.01;
+        const double outNoCut  = sustainedRms (0.0f);
+        const double outCut    = sustainedRms (200.0f);
+
+        std::printf ("  last-block RMS, Tail Cut off    : %6.2f dBFS\n", outNoCut);
+        std::printf ("  last-block RMS, Tail Cut 200 ms : %6.2f dBFS\n", outCut);
+
+        check (inRms - outNoCut > 10.0,
+               "without Tail Cut a sustained sidechain holds the duck");
+        check (std::abs (inRms - outCut) < 0.5,
+               "Tail Cut 200 ms releases the duck while the sidechain is still loud");
+    }
+
+    //==============================================================================
     // Parameter export check.
 
     void testParameterExport (juce::AudioPluginInstance& inst)
@@ -665,7 +728,7 @@ namespace
 
         const juce::StringArray expected
             { "Threshold", "Ratio", "Attack", "Release", "Detection", "Trigger",
-              "Filter On", "SC HPF", "SC LPF", "Mix", "Output", "Bypass",
+              "Filter On", "SC HPF", "SC LPF", "Mix", "Output", "Tail Cut", "Bypass",
               "Scope Grid", "Scope Amp Scale", "Scope Window", "Scope Zoom",
               "Scope Stack", "Scope Sync" };
 
@@ -707,6 +770,7 @@ int main (int argc, char* argv[])
     testOutputTrim (*plugin);
     testSidechainFilter (*plugin);
     testEngineIdentity (*plugin);
+    testTailCut (*plugin);
 
     std::printf ("\n%d / %d checks passed\n", checks - failures, checks);
     return failures == 0 ? 0 : 1;
