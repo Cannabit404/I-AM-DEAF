@@ -96,6 +96,8 @@ IAMDeafAudioProcessor::IAMDeafAudioProcessor()
                      juce::ParameterID { scopeStackID, 1 }, "Scope Stack", false),
                  std::make_unique<juce::AudioParameterBool> (
                      juce::ParameterID { scopeSyncID, 1 }, "Scope Sync", false),
+                 std::make_unique<juce::AudioParameterBool> (
+                     juce::ParameterID { scopeMatrixID, 1 }, "Matrix FX", false),
              })
 {
 }

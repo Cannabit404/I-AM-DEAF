@@ -72,6 +72,7 @@ public:
     static constexpr auto scopeZoomID = "scopeZoom";    // 0.25 .. 4.0
     static constexpr auto scopeStackID = "scopeStack";  // Multi view: stacked lanes instead of overlay
     static constexpr auto scopeSyncID  = "scopeSync";   // trigger-locked scope timebase (SC Sync)
+    static constexpr auto scopeMatrixID = "scopeMatrix"; // animated Matrix FX background (off by default)
 
     juce::AudioProcessorValueTreeState apvts;
 

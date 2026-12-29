@@ -44,7 +44,7 @@ private:
 
 //==============================================================================
 // A two-option segmented toggle bound to a 0/1 float parameter.
-class SegToggle : public juce::Component
+class SegToggle : public juce::Component, public juce::SettableTooltipClient
 {
 public:
     SegToggle (juce::AudioProcessorValueTreeState& vts,
@@ -106,6 +106,8 @@ private:
     void runPreview();         // pause: re-render frozen audio with current params
     void clampPausedView();    // keep the paused window inside the frozen data
     double pausedWindowSamples() const;
+    void updateMatrix (double dt);
+    void drawMatrixBackground (juce::Graphics& g, const juce::Rectangle<int> area) const;
 
     IAMDeafAudioProcessor& audioProcessor;
     juce::AudioProcessorValueTreeState& apvts;
@@ -177,6 +179,21 @@ private:
 
     std::vector<float> laneScales;   // per-lane Auto scale (stack mode), smoothed
 
+    // Matrix FX: optional animated scope background (purple hexagon pattern +
+    // falling green glyphs). Off by default - it costs CPU.
+    struct MatrixColumn
+    {
+        bool active = false;
+        float headY = 0.0f;
+        float speed = 0.0f;          // px/s
+        int trailLen = 0;
+        float spawnIn = 0.0f;
+        float mutateIn = 0.0f;
+        std::vector<char> chars;
+    };
+    std::vector<MatrixColumn> matrixCols;
+    juce::Random matrixRng;
+
     // Host transport (refreshed by the timer; empty when the host gives none)
     juce::Optional<double> hostBpm;
     bool hostPlaying = false;
@@ -191,15 +208,16 @@ private:
     juce::TextButton splitBtn, bypassBtn, filterOnBtn;
     juce::TextButton trMainSumBtn, trSideSumBtn;
     juce::TextButton trMainLBtn, trMainRBtn, trSideLBtn, trSideRBtn;
-    juce::TextButton presetsBtn, pauseBtn, stackBtn, syncBtn, measureBtn, alignBtn;
+    juce::TextButton presetsBtn, pauseBtn, stackBtn, syncBtn, measureBtn, alignBtn, matrixBtn;
     juce::ComboBox windowCombo;
+    juce::ComboBox tracePresetCombo;
     juce::Label scStatusLabel;
 
     // Bindings for the boolean ToggleButton parameters (must outlive the editor).
     std::unique_ptr<juce::AudioProcessorValueTreeState::ButtonAttachment>
         splitAtt, bypassAtt, filterOnAtt,
         trMainSumAtt, trSideSumAtt, trMainLAtt, trMainRAtt, trSideLAtt, trSideRAtt,
-        stackAtt, syncAtt;
+        stackAtt, syncAtt, matrixAtt;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (IAMDeafAudioProcessorEditor)
 };

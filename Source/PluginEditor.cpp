@@ -518,6 +518,7 @@ IAMDeafAudioProcessorEditor::IAMDeafAudioProcessorEditor (IAMDeafAudioProcessor&
       syncBtn ("Sync"),
       measureBtn ("Measure"),
       alignBtn ("Align"),
+      matrixBtn ("Matrix"),
       scStatusLabel()
 {
     setSize (820, 600);
@@ -630,6 +631,68 @@ IAMDeafAudioProcessorEditor::IAMDeafAudioProcessorEditor (IAMDeafAudioProcessor&
         }
     };
 
+    matrixBtn.setClickingTogglesState (true);
+    matrixBtn.setTooltip ("Matrix FX: animated hexagon + glyph background (costs CPU)");
+
+    // ---- Tooltips for every remaining control ----
+    knobThreshold.setTooltip ("Threshold (dB): the sidechain level above which ducking starts");
+    knobRatio.setTooltip     ("Ducking ratio: fine steps over the whole knob, '1 : inf' only at the very end");
+    knobAttack.setTooltip    ("Attack: how fast the duck closes (ms)");
+    knobRelease.setTooltip   ("Release: how fast the duck opens again (ms)");
+    knobMix.setTooltip       ("Mix: 0% = no ducking, 100% = full ducking");
+    knobOutput.setTooltip    ("Output trim (dB) applied to the main signal");
+    knobHpf.setTooltip       ("Sidechain high-pass: removes rumble below this cutoff before detection");
+    knobLpf.setTooltip       ("Sidechain low-pass: softens the trigger above this cutoff");
+
+    viewToggle.setTooltip      ("Single: one source. Multi: overlay or stack all traces");
+    sourceToggle.setTooltip    ("Single view: show the Main output or the Sidechain input");
+    detectionToggle.setTooltip ("Peak vs RMS envelope detection of the sidechain");
+    triggerToggle.setTooltip   ("Sidechain: duck from the SC bus. Internal: duck from the main signal");
+    gridToggle.setTooltip      ("Beat grid from the host tempo, or a millisecond ruler");
+    ampScaleToggle.setTooltip  ("Auto: normalise to the window peak. dB: absolute dBFS scale");
+
+    splitBtn.setTooltip    ("Single view: show Left and Right as separate traces");
+    bypassBtn.setTooltip   ("Fully transparent bypass (bit-exact)");
+    filterOnBtn.setTooltip ("Enable the sidechain HPF/LPF before detection");
+    presetsBtn.setTooltip  ("Factory presets");
+    pauseBtn.setTooltip    ("Freeze the scope: wheel zooms, drag pans, double-click resets; settings still preview on the frozen audio");
+    windowCombo.setTooltip ("Time window shown in the scope");
+
+    // ---- Trace preset dropdown (action menu on top of the trace buttons) ----
+    addAndMakeVisible (matrixBtn);
+    addAndMakeVisible (tracePresetCombo);
+    tracePresetCombo.addItemList ({ "All", "Main only", "Sidechain only", "Sums only" }, 1);
+    tracePresetCombo.setSelectedItemIndex (-1, juce::dontSendNotification);
+    tracePresetCombo.setTooltip ("Set all trace toggles at once");
+    tracePresetCombo.onChange = [this]
+    {
+        const int idx = tracePresetCombo.getSelectedItemIndex();   // 0..3, -1 = none
+        if (idx < 0)
+            return;
+
+        const bool all      = idx == 0;
+        const bool mainOnly = idx == 1;
+        const bool scOnly   = idx == 2;
+        const bool sumsOnly = idx == 3;
+
+        auto setT = [] (juce::AudioProcessorValueTreeState& vts,
+                        const juce::String& id, bool on)
+        {
+            if (auto* p = vts.getParameter (id))
+                p->setValueNotifyingHost (on ? 1.0f : 0.0f);
+        };
+
+        setT (apvts, IAMDeafAudioProcessor::trMainSumID, all || mainOnly || sumsOnly);
+        setT (apvts, IAMDeafAudioProcessor::trSideSumID, all || scOnly   || sumsOnly);
+        setT (apvts, IAMDeafAudioProcessor::trMainLID,   all || mainOnly);
+        setT (apvts, IAMDeafAudioProcessor::trMainRID,   all || mainOnly);
+        setT (apvts, IAMDeafAudioProcessor::trSideLID,   all || scOnly);
+        setT (apvts, IAMDeafAudioProcessor::trSideRID,   all || scOnly);
+
+        // Action, not state: collapse back to "nothing selected".
+        tracePresetCombo.setSelectedItemIndex (-1, juce::dontSendNotification);
+    };
+
     for (int i = 0; i < numWindowPresets; ++i)
         windowCombo.addItem (windowPresets[i].name, i);
 
@@ -667,6 +730,7 @@ IAMDeafAudioProcessorEditor::IAMDeafAudioProcessorEditor (IAMDeafAudioProcessor&
     trSideRAtt   = std::make_unique<juce::AudioProcessorValueTreeState::ButtonAttachment> (apvts, IAMDeafAudioProcessor::trSideRID,   trSideRBtn);
     stackAtt     = std::make_unique<juce::AudioProcessorValueTreeState::ButtonAttachment> (apvts, IAMDeafAudioProcessor::scopeStackID, stackBtn);
     syncAtt      = std::make_unique<juce::AudioProcessorValueTreeState::ButtonAttachment> (apvts, IAMDeafAudioProcessor::scopeSyncID,  syncBtn);
+    matrixAtt    = std::make_unique<juce::AudioProcessorValueTreeState::ButtonAttachment> (apvts, IAMDeafAudioProcessor::scopeMatrixID, matrixBtn);
 
     startTimerHz (60);
 }
@@ -777,6 +841,10 @@ void IAMDeafAudioProcessorEditor::resized()
     trSideRBtn.setBounds   (280 + (traceW + gap) * 5, traceY, traceW, traceH);
     stackBtn.setBounds     (280 + (traceW + gap) * 6, traceY, traceW, traceH);
 
+    // Above the trace row: preset dropdown + Matrix FX toggle.
+    tracePresetCombo.setBounds (488, H - 112, 140, 20);
+    matrixBtn.setBounds        (636, H - 112,  70, 20);
+
     scStatusLabel.setBounds (280, H - 54, W - 310, 22);
 }
 
@@ -852,6 +920,11 @@ void IAMDeafAudioProcessorEditor::drawScope (juce::Graphics& g, juce::Rectangle<
 
     g.setColour (juce::Colour (0xFF0A0A0C));
     g.fillRoundedRectangle (r, 8.0f);
+
+    // Matrix FX background (optional, off by default): purple hexagon skin +
+    // falling green glyphs, behind everything else.
+    if (getParamValue (IAMDeafAudioProcessor::scopeMatrixID) >= 0.5f)
+        drawMatrixBackground (g, area);
 
     // ---- Read view state ----
     const bool dBMode = getParamValue (IAMDeafAudioProcessor::scopeAmpID) >= 0.5f;
@@ -1687,6 +1760,126 @@ double IAMDeafAudioProcessorEditor::pausedWindowSamples() const
     return juce::jlimit (64.0, maxN, base / pausedZoom);
 }
 
+//==============================================================================
+// Matrix FX (optional animated background)
+//==============================================================================
+void IAMDeafAudioProcessorEditor::updateMatrix (double dt)
+{
+    const int W = scopeArea().getWidth();
+    const int H = scopeArea().getHeight();
+    const int colSpacing = 16;
+    const int cellH = 14;
+    const int wantCols = juce::jmax (1, W / colSpacing);
+
+    if ((int) matrixCols.size() != wantCols)
+    {
+        matrixCols.assign ((size_t) wantCols, MatrixColumn {});
+        for (auto& c : matrixCols)
+            c.spawnIn = matrixRng.nextFloat () * 2.0f;
+    }
+
+    for (auto& c : matrixCols)
+    {
+        if (!c.active)
+        {
+            c.spawnIn -= (float) dt;
+            if (c.spawnIn <= 0.0f)
+            {
+                c.active   = true;
+                c.headY    = -matrixRng.nextFloat () * (float) H * 0.5f;
+                c.speed    = 70.0f + matrixRng.nextFloat () * 160.0f;
+                c.trailLen = 6 + matrixRng.nextInt (9);   // 6..14
+                c.chars.assign ((size_t) c.trailLen,
+                                (char) (33 + matrixRng.nextInt (94)));
+                c.mutateIn = 0.1f + matrixRng.nextFloat () * 0.3f;
+            }
+            continue;
+        }
+
+        c.headY += c.speed * (float) dt;
+
+        // Glyphs mutate slowly - the classic code-rain shimmer.
+        c.mutateIn -= (float) dt;
+        if (c.mutateIn <= 0.0f)
+        {
+            c.chars[(size_t) matrixRng.nextInt (c.trailLen)] =
+                (char) (33 + matrixRng.nextInt (94));
+            c.mutateIn = 0.1f + matrixRng.nextFloat () * 0.3f;
+        }
+
+        if (c.headY - (float) c.trailLen * (float) cellH > (float) H)
+        {
+            c.active  = false;
+            c.spawnIn = 0.3f + matrixRng.nextFloat () * 2.5f;
+        }
+    }
+}
+
+void IAMDeafAudioProcessorEditor::drawMatrixBackground (juce::Graphics& g,
+                                                        const juce::Rectangle<int> area) const
+{
+    auto r = area.toFloat();
+
+    // ---- Purple hexagon pattern (the skin) ----
+    {
+        const float s = 26.0f;                          // hexagon radius
+        const float vSpacing = std::sqrt (3.0f) * s;
+        const float d60 = juce::MathConstants<float>::pi / 3.0f;
+
+        juce::Path hexes;
+        int j = 0;
+        for (float cx = r.getX() - s; cx < r.getRight() + s; cx += 1.5f * s, ++j)
+        {
+            const float yOff = (j & 1) ? (vSpacing * 0.5f) : 0.0f;
+
+            for (float cy = r.getY() - vSpacing + yOff;
+                 cy < r.getBottom() + vSpacing; cy += vSpacing)
+            {
+                for (int k = 0; k < 6; ++k)
+                {
+                    const float a = d60 * (float) k;
+                    const float px = cx + s * std::cos (a);
+                    const float py = cy + s * std::sin (a);
+                    if (k == 0) hexes.startNewSubPath (px, py);
+                    else        hexes.lineTo (px, py);
+                }
+                hexes.closeSubPath ();
+            }
+        }
+
+        g.setColour (juce::Colour (0xFF9C27B0).withAlpha (0.07f));
+        g.strokePath (hexes, juce::PathStrokeType (1.0f));
+    }
+
+    // ---- Green falling glyphs ----
+    {
+        const int colSpacing = 16, cellH = 14;
+        const juce::Font font (juce::FontOptions ("Courier New", 12.0f, 0));
+        g.setFont (font);
+
+        for (int c = 0; c < (int) matrixCols.size(); ++c)
+        {
+            const auto& col = matrixCols[(size_t) c];
+            if (!col.active)
+                continue;
+
+            const float x = r.getX() + 3.0f + (float) c * colSpacing;
+
+            for (int k = 0; k < col.trailLen; ++k)
+            {
+                const float y = col.headY - (float) k * (float) cellH;
+                if (y < r.getY() - cellH || y > r.getBottom() + cellH)
+                    continue;
+
+                const float fade = 1.0f - (float) k / (float) juce::jmax (1, col.trailLen);
+                g.setColour (juce::Colour (0xFF00E676).withAlpha (0.45f * fade * fade + 0.03f));
+                g.drawText (juce::String (std::string (1, col.chars[(size_t) k]).c_str ()),
+                            (int) x, (int) y, colSpacing, cellH, juce::Justification::centred);
+            }
+        }
+    }
+}
+
 void IAMDeafAudioProcessorEditor::clampPausedView()
 {
     const double n = pausedWindowSamples();
@@ -1807,6 +2000,10 @@ void IAMDeafAudioProcessorEditor::timerCallback()
     lastTickNs = nowNs;
 
     dtSmoothed = (dtSmoothed <= 0.0) ? dtRaw : dtSmoothed * 0.8 + dtRaw * 0.2;
+
+    // Matrix FX animation advances on the smoothed frame dt.
+    if (getParamValue (IAMDeafAudioProcessor::scopeMatrixID) >= 0.5f)
+        updateMatrix (dtSmoothed);
 
     if (!paused)
     {

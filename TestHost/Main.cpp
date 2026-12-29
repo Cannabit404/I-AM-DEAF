@@ -730,7 +730,7 @@ namespace
             { "Threshold", "Ratio", "Attack", "Release", "Detection", "Trigger",
               "Filter On", "SC HPF", "SC LPF", "Mix", "Output", "Tail Cut", "Bypass",
               "Scope Grid", "Scope Amp Scale", "Scope Window", "Scope Zoom",
-              "Scope Stack", "Scope Sync" };
+              "Scope Stack", "Scope Sync", "Matrix FX" };
 
         for (const auto& name : expected)
             check (findParam (inst, name) != nullptr, name + " is exposed to the host");
