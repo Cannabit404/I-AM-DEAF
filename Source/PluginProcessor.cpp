@@ -323,6 +323,12 @@ void IAMDeafAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce
     }
     monoSamples.fetch_add (numSamples);
 
+    // Scope diagnostic: dim chip while the Tail Cut budget counts down.
+    tailCutArmed.store (duckEngine.tailCutMs > 0.0f
+                        && duckEngine.releaseStartSample >= 0
+                        && !duckEngine.tailCutLatched
+                        && !duckEngine.forceActive);
+
     // ---------------------------------------------------------------------
     // Oscilloscope capture, six planes: dry main input, processed output and
     // the raw sidechain bus. Dry + SC let the editor re-render the frozen

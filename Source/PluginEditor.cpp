@@ -894,11 +894,14 @@ void IAMDeafAudioProcessorEditor::resized()
 
     detectionToggle.setBounds (20, 140, 220, 26);
 
-    // 4-across row: Attack / Release / Tail Cut / Front Cut
+    // 4-across row: Attack / Release / Front Cut / Tail Cut (new knob).
+    // Front Cut sits in the old Tail Cut slot: it carries the from-start
+    // (max-hold) behavior the old knob had; Tail Cut is the new knob with
+    // the budget running from the sample END.
     knobAttack.setBounds  (20,  176, 52, 88);
     knobRelease.setBounds (76,  176, 52, 88);
-    knobTail.setBounds    (132, 176, 52, 88);
-    knobFront.setBounds   (188, 176, 52, 88);
+    knobFront.setBounds   (132, 176, 52, 88);
+    knobTail.setBounds    (188, 176, 52, 88);
 
     triggerToggle.setBounds (20, 272, 220, 26);
 
@@ -1463,16 +1466,23 @@ void IAMDeafAudioProcessorEditor::drawScope (juce::Graphics& g, juce::Rectangle<
             }
         }
 
-        // ---- Tail-cut flash chip ("TC"), top-right corner ----
-        if (audioProcessor.isTailCutIndicating ())
+        // ---- Tail-cut chip ("TC"), top-right corner ----
+        // Bright while a cut fires; dim while a Tail Cut budget is counting
+        // down from the sample end (makes the anchor moment visible).
+        const bool tcFire = audioProcessor.isTailCutIndicating ();
+        const bool tcArm  = !tcFire && audioProcessor.isTailCutArmed ();
+
+        if (tcFire || tcArm)
         {
             const float cw = 34.0f, chh = 15.0f;
             const float cx = r.getRight() - cw - 6.0f;
             const float cy = r.getY() + 6.0f;
+            const juce::Colour tcCol = juce::Colour (0xFFCE93D8)
+                                     .withAlpha (tcFire ? 0.9f : 0.40f);
 
             g.setColour (juce::Colour (0xFF0A0A0C).withAlpha (0.80f));
             g.fillRoundedRectangle (cx, cy, cw, chh, 4.0f);
-            g.setColour (juce::Colour (0xFFCE93D8).withAlpha (0.9f));
+            g.setColour (tcCol);
             g.drawRoundedRectangle (cx, cy, cw, chh, 4.0f, 1.0f);
             g.setFont (juce::Font (juce::FontOptions (9.0f, juce::Font::bold)));
             g.drawText ("TC", (int) cx, (int) cy + 1, (int) cw, (int) chh - 2,

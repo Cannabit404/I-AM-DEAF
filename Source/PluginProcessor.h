@@ -116,6 +116,12 @@ public:
     // True while the tail-cut flash window is open (scope "TC" chip).
     bool isTailCutIndicating() const { return monoSamples.load() < tailCutFlashUntil.load(); }
 
+    // True while a Tail Cut budget is counting (trigger silent, waiting out
+    // the knob value) - the scope shows a dim "TC" chip so the anchor moment
+    // is visible in the DAW.
+    std::atomic<bool> tailCutArmed { false };
+    bool isTailCutArmed() const { return tailCutArmed.load(); }
+
     // Maps a ratio parameter value (0..1000) to a real ratio (1 .. inf).
     static float ratioFromParam (float v);
     static juce::String ratioText (float v);
