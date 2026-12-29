@@ -128,7 +128,7 @@ bool IAMDeafAudioProcessor::isBusesLayoutSupported (const BusesLayout& layouts) 
     // Ableton Live only ever exposes main + one sidechain to VST3 plugins.
     for (int i = 0; i < layouts.inputBuses.size(); ++i)
     {
-        const auto& cs = layouts.inputBuses[i].channelSet;
+        const auto& cs = layouts.inputBuses[(size_t) i];
         if (cs != juce::AudioChannelSet::stereo() && cs != juce::AudioChannelSet::disabled())
             return false;
     }
@@ -162,18 +162,15 @@ void IAMDeafAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce
 {
     juce::ScopedNoDenormals noDenormals;
 
-    auto* mainIn  = getBusBuffer (buffer, true, 0);
-    auto* mainOut = getBusBuffer (buffer, false, 0);
+    // getBusBuffer returns an AudioBuffer view BY VALUE (it references the host's
+    // memory), so hold it as a value, not a pointer.
+    auto mainIn  = getBusBuffer (buffer, true, 0);
+    auto mainOut = getBusBuffer (buffer, false, 0);
     const int numSamples = buffer.getNumSamples();
 
     // ---------------------------------------------------------------------
-    // Locate the sidechain bus (second input bus), if the host connected it.
-    const juce::AudioBus* scBus = nullptr;
-    if (getBusCount (true) >= 2)
-    {
-        if (const auto* b = getBus (true, 1); b != nullptr && b->channelCount() >= 2)
-            scBus = b;
-    }
+    // Determine whether the host connected the sidechain bus (second input bus).
+    const bool scConnected = getChannelCountOfBus (true, 1) >= 2;
 
     // ---------------------------------------------------------------------
     // Read parameters (snapshot once per block).
@@ -190,7 +187,7 @@ void IAMDeafAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce
     const float outputDb  = *apvts.getRawParameterValue (outputID);
     const bool  bypass    = *apvts.getRawParameterValue (bypassID) > 0.5f;
 
-    const bool hasSc = (scBus != nullptr) && ! internal;
+    const bool hasSc = scConnected && ! internal;
     scActive.store (hasSc);
 
     // ---------------------------------------------------------------------
@@ -208,13 +205,17 @@ void IAMDeafAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce
 
     if (hasSc)
     {
-        triggerL = scBus->getReadPointer (0);
-        triggerR = scBus->getReadPointer (1);
+        // Sidechain bus is connected: build a view of it (input bus index 1) and
+        // read its two channels. getBusBuffer returns a view that references the
+        // host's memory, so these pointers stay valid for the whole block.
+        const auto scIn = getBusBuffer (buffer, true, 1);
+        triggerL = scIn.getReadPointer (0);
+        triggerR = scIn.getReadPointer (1);
     }
     else if (internal)
     {
-        triggerL = mainIn->getReadPointer (0);
-        triggerR = mainIn->getReadPointer (1);
+        triggerL = mainIn.getReadPointer (0);
+        triggerR = mainIn.getReadPointer (1);
     }
 
     float gainDb = 0.0f;
@@ -224,8 +225,8 @@ void IAMDeafAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce
         // Pure pass-through: bypass means fully transparent.
         for (int i = 0; i < numSamples; ++i)
         {
-            mainOut->getWritePointer (0)[i] = mainIn->getReadPointer (0)[i];
-            mainOut->getWritePointer (1)[i] = mainIn->getReadPointer (1)[i];
+            mainOut.getWritePointer (0)[i] = mainIn.getReadPointer (0)[i];
+            mainOut.getWritePointer (1)[i] = mainIn.getReadPointer (1)[i];
         }
     }
     else if (triggerL != nullptr)
@@ -263,7 +264,7 @@ void IAMDeafAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce
 
             const float levelL = useRms ? std::sqrt (env[0]) : env[0];
             const float levelR = useRms ? std::sqrt (env[1]) : env[1];
-            const float levelDb = 20.0f * std::log10 (std::max ({ levelL, levelR }) + 1e-6f);
+            const float levelDb = 20.0f * std::log10 (std::max (levelL, levelR) + 1e-6f);
 
             // ---- Gain computer (threshold + ratio) ----
             float targetDb = 0.0f;
@@ -279,8 +280,8 @@ void IAMDeafAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce
 
             // ---- Apply gain + output trim to the main signal ----
             const float g = decibelsToLinear (gainDb + outputDb);
-            mainOut->getWritePointer (0)[i] = mainIn->getReadPointer (0)[i] * g;
-            mainOut->getWritePointer (1)[i] = mainIn->getReadPointer (1)[i] * g;
+            mainOut.getWritePointer (0)[i] = mainIn.getReadPointer (0)[i] * g;
+            mainOut.getWritePointer (1)[i] = mainIn.getReadPointer (1)[i] * g;
         }
     }
     else
@@ -289,8 +290,8 @@ void IAMDeafAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce
         for (int i = 0; i < numSamples; ++i)
         {
             const float g = decibelsToLinear (outputDb);
-            mainOut->getWritePointer (0)[i] = mainIn->getReadPointer (0)[i] * g;
-            mainOut->getWritePointer (1)[i] = mainIn->getReadPointer (1)[i] * g;
+            mainOut.getWritePointer (0)[i] = mainIn.getReadPointer (0)[i] * g;
+            mainOut.getWritePointer (1)[i] = mainIn.getReadPointer (1)[i] * g;
         }
         gainDb = 0.0f;
     }
@@ -302,8 +303,8 @@ void IAMDeafAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce
     {
         const juce::SpinLock::ScopedLockType lock (scopeLock);
 
-        const float* outL = mainOut->getReadPointer (0);
-        const float* outR = mainOut->getReadPointer (1);
+        const float* outL = mainOut.getReadPointer (0);
+        const float* outR = mainOut.getReadPointer (1);
         auto& mL = scopeData[0];
         auto& mR = scopeData[1];
 
@@ -347,7 +348,7 @@ juce::AudioProcessorEditor* IAMDeafAudioProcessor::createEditor()
 //==============================================================================
 void IAMDeafAudioProcessor::getStateInformation (juce::MemoryBlock& destData)
 {
-    if (auto xml = apvts.state.createXML(); xml != nullptr)
+    if (auto xml = apvts.state.createXml(); xml != nullptr)
         copyXmlToBinary (*xml, destData);
 }
 

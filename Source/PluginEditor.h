@@ -4,6 +4,8 @@
 #include <juce_gui_basics/juce_gui_basics.h>
 
 #include <functional>
+#include <memory>
+#include <vector>
 
 class IAMDeafAudioProcessor;
 
@@ -15,6 +17,7 @@ public:
     Knob (juce::AudioProcessorValueTreeState& vts,
           const juce::String& paramID,
           juce::String title,
+          float defaultValue,
           std::function<juce::String (float)> valueText);
 
     void paint (juce::Graphics&) override;
@@ -23,6 +26,8 @@ public:
     void mouseUp (const juce::MouseEvent&) override;
     void mouseDoubleClick (const juce::MouseEvent&) override;
     void mouseWheelMove (const juce::MouseEvent&, const juce::MouseWheelDetails&) override;
+    void mouseEnter (const juce::MouseEvent&) override;
+    void mouseExit (const juce::MouseEvent&) override;
 
 private:
     juce::AudioParameterFloat* param { nullptr };
@@ -31,6 +36,7 @@ private:
     float defaultValue = 0.0f;
     int dragStartY = 0;
     float dragStartNorm = 0.0f;
+    bool hovering = false;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (Knob)
 };
@@ -56,7 +62,8 @@ private:
 };
 
 //==============================================================================
-class IAMDeafAudioProcessorEditor : public juce::AudioProcessorEditor
+class IAMDeafAudioProcessorEditor : public juce::AudioProcessorEditor,
+                                    private juce::Timer
 {
 public:
     explicit IAMDeafAudioProcessorEditor (IAMDeafAudioProcessor&);
@@ -91,11 +98,16 @@ private:
     Knob knobHpf, knobLpf;
     SegToggle viewToggle, sourceToggle, detectionToggle, triggerToggle;
 
-    juce::ToggleButton splitBtn, bypassBtn, filterOnBtn;
-    juce::ToggleButton trMainSumBtn, trSideSumBtn;
-    juce::ToggleButton trMainLBtn, trMainRBtn, trSideLBtn, trSideRBtn;
+    juce::TextButton splitBtn, bypassBtn, filterOnBtn;
+    juce::TextButton trMainSumBtn, trSideSumBtn;
+    juce::TextButton trMainLBtn, trMainRBtn, trSideLBtn, trSideRBtn;
     juce::TextButton presetsBtn;
     juce::Label scStatusLabel;
+
+    // Bindings for the boolean ToggleButton parameters (must outlive the editor).
+    std::unique_ptr<juce::AudioProcessorValueTreeState::ButtonAttachment>
+        splitAtt, bypassAtt, filterOnAtt,
+        trMainSumAtt, trSideSumAtt, trMainLAtt, trMainRAtt, trSideLAtt, trSideRAtt;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (IAMDeafAudioProcessorEditor)
 };
