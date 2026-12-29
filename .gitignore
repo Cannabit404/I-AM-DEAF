@@ -1,0 +1,37 @@
+# Build directories
+build/
+out/
+cmake-build*/
+CMakeFiles/
+CMakeCache.txt
+
+# JUCE framework is a dependency (clone separately - see README)
+JUCE/
+
+# Visual Studio / IDE
+.vs/
+.idea/
+*.suo
+*.user
+*.sdf
+*.opendb
+*.VC.db
+*.vcxproj
+*.vcxproj.filters
+*.vcxproj.user
+
+# Compiled objects / binaries
+*.obj
+*.pdb
+*.ilk
+*.exe
+*.dll
+*.lib
+*.exp
+*.ipdb
+*.iobj
+
+# OS
+Thumbs.db
+Desktop.ini
+.DS_Store
