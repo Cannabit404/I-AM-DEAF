@@ -16,6 +16,10 @@ public:
     bool isBusesLayoutSupported (const BusesLayout& layouts) const override;
     void processBlock (juce::AudioBuffer<float>&, juce::MidiBuffer&) override;
 
+    // Expose the APVTS "Bypass" parameter as the canonical bypass, so the
+    // VST3 wrapper does not add a second host-side "Bypass" parameter.
+    juce::AudioProcessorParameter* getBypassParameter() const override;
+
     //==============================================================================
     juce::AudioProcessorEditor* createEditor() override;
     bool hasEditor() const override;

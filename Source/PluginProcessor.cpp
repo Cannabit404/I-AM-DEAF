@@ -137,6 +137,12 @@ bool IAMDeafAudioProcessor::isBusesLayoutSupported (const BusesLayout& layouts) 
 }
 
 //==============================================================================
+juce::AudioProcessorParameter* IAMDeafAudioProcessor::getBypassParameter() const
+{
+    return apvts.getParameter (bypassID);
+}
+
+//==============================================================================
 float IAMDeafAudioProcessor::ratioFromParam (float v) { return ratioFromParamValue (v); }
 
 juce::String IAMDeafAudioProcessor::ratioText (float v)
@@ -196,7 +202,9 @@ void IAMDeafAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce
     const float atkCoef = 1.0f - std::exp (-1.0f / (float) (attackMs  * 0.001 * sampleRate));
     const float relCoef = 1.0f - std::exp (-1.0f / (float) (releaseMs * 0.001 * sampleRate));
     const float aLpf    = filterOn ? lpfCoeff (lpfHz, sampleRate) : 1.0f;
-    const float aHpf    = filterOn ? (1.0f - aLpf) : 1.0f;
+    // One-pole high-pass in the form y = a * (y_prev + x - x_prev) uses
+    // a = rc / (rc + dt) = 1 - lpfCoeff() at its own cutoff frequency.
+    const float aHpf    = filterOn ? (1.0f - lpfCoeff (hpfHz, sampleRate)) : 1.0f;
 
     // Trigger source channels: sidechain bus, or the main input (internal trigger).
     const float* triggerL = nullptr;
