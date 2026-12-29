@@ -92,7 +92,10 @@ private:
     int windowPresetIndex() const;
     // Length in seconds of the selected time-window preset. Beat-based presets
     // use the host tempo when available, otherwise a 120 BPM fallback.
+    // While paused the tempo frozen at pause time wins, so the window size
+    // cannot jump when the live transport changes.
     double windowPresetSeconds (int presetIndex) const;
+    double effectiveBpm() const;
     int currentWindowSamples() const;
     juce::Rectangle<int> scopeArea() const;
 
@@ -115,10 +118,22 @@ private:
 
     // Smoothed display timebase: absolute sample position of the right edge.
     // Follows the audio write head with a short time constant so the waveform
-    // glides instead of stepping in audio-block increments.
+    // glides instead of stepping in audio-block increments. In SC Sync mode
+    // it follows the last sidechain transient instead (trigger-locked view).
     double dispTotal = 0.0;
     bool dispInit = false;
     int64_t lastTickNs = 0;
+    double dtSmoothed = 0.0;
+
+    // SC Sync event bookkeeping (fed by the processor's detectors).
+    int64_t prevHeadSeen = 0;
+    int64_t lastSyncTriggerSeq = -1;
+    int64_t lastSyncOnsetSeq = -1;
+    int64_t scTriggerAbs = -1;        // newest transient (keeps the sync lock)
+    int64_t latencyTriggerAbs = -1;   // newest transient awaiting onset pairing
+    std::vector<int64_t> pendingLatency; // recent SC->onset deltas in samples
+    double latencyMs = 0.0;
+    bool latencyValid = false;
 
     // Editor-side mirror of the processor's scope ring (six planes:
     // dryL, dryR, outL, outR, scL, scR). Only the incremental copy touches
@@ -169,7 +184,7 @@ private:
     juce::TextButton splitBtn, bypassBtn, filterOnBtn;
     juce::TextButton trMainSumBtn, trSideSumBtn;
     juce::TextButton trMainLBtn, trMainRBtn, trSideLBtn, trSideRBtn;
-    juce::TextButton presetsBtn, pauseBtn, stackBtn;
+    juce::TextButton presetsBtn, pauseBtn, stackBtn, syncBtn;
     juce::ComboBox windowCombo;
     juce::Label scStatusLabel;
 
@@ -177,7 +192,7 @@ private:
     std::unique_ptr<juce::AudioProcessorValueTreeState::ButtonAttachment>
         splitAtt, bypassAtt, filterOnAtt,
         trMainSumAtt, trSideSumAtt, trMainLAtt, trMainRAtt, trSideLAtt, trSideRAtt,
-        stackAtt;
+        stackAtt, syncAtt;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (IAMDeafAudioProcessorEditor)
 };

@@ -8,8 +8,10 @@
 
 namespace
 {
-    // Maps ratio parameter value (0..1000) -> real ratio (1 .. ~10001, >=1000 shown as inf)
-    inline float ratioFromParamValue (float v) { return 1.0f + (v / 10.0f) * (v / 10.0f); }
+    // Maps ratio parameter value (0..1000) -> real ratio (1 .. ~1001, >=999 shown as inf).
+    // Quadratic over the FULL knob range: fine steps at the bottom (v=32 -> 2:1,
+    // v=100 -> 11:1), "1 : inf" only in the last sliver (v >= 999).
+    inline float ratioFromParamValue (float v) { return 1.0f + v * v / 1000.0f; }
 }
 
 IAMDeafAudioProcessor::IAMDeafAudioProcessor()
@@ -89,6 +91,8 @@ IAMDeafAudioProcessor::IAMDeafAudioProcessor()
                      juce::NormalisableRange<float> (0.25f, 4.0f, 0.01f, 0.5f), 1.0f),
                  std::make_unique<juce::AudioParameterBool> (
                      juce::ParameterID { scopeStackID, 1 }, "Scope Stack", false),
+                 std::make_unique<juce::AudioParameterBool> (
+                     juce::ParameterID { scopeSyncID, 1 }, "Scope Sync", false),
              })
 {
 }
@@ -115,6 +119,12 @@ void IAMDeafAudioProcessor::prepareToPlay (double newSampleRate, int)
     duckEngine.reset();
     duckEngine.sampleRate = newSampleRate;
     grDb.store (0.0f);
+
+    // Scope-sync detectors start from silence.
+    scFastLevel = scSlowLevel = mainFastLevel = mainSlowLevel = 0.0f;
+    lastTriggerAbs = lastOnsetAbs = -1;
+    scopeTriggerPos.store (-1);
+    scopeOnsetPos.store (-1);
 
     // (Re)allocate the scope rings for the new sample rate. Audio is stopped
     // here, but the editor may still read - take the lock.
@@ -230,6 +240,10 @@ void IAMDeafAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce
     auto mainOut = getBusBuffer (buffer, false, 0);
     const int numSamples = buffer.getNumSamples();
 
+    // Absolute sample position of the first sample of this block (before the
+    // ring capture advances the write head). Used by the scope-sync detectors.
+    const int64_t blockStartAbs = scopeTotalWritten.load ();
+
     // ---------------------------------------------------------------------
     // Determine whether the host connected the sidechain bus (second input bus).
     const bool scConnected = getChannelCountOfBus (true, 1) >= 2;
@@ -315,6 +329,56 @@ void IAMDeafAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce
 
         scopeWritePos = (scopeWritePos + numSamples) % L;
         scopeTotalWritten.fetch_add (numSamples, std::memory_order_relaxed);
+    }
+
+    // ---------------------------------------------------------------------
+    // Scope-sync detectors: transients on the detection source (sidechain
+    // bus, or the main input in internal mode) and level onsets on the main
+    // input. The editor pairs them for the SC Sync lock and the latency
+    // readout. Purely visual - never touches the audio path.
+    {
+        const float coefFast = 1.0f - std::exp (-1.0f / (float) (0.001 * sampleRate));
+        const float coefSlow = 1.0f - std::exp (-1.0f / (float) (0.150 * sampleRate));
+        const int64_t rearmTrig = (int64_t) (0.04 * sampleRate);
+        const int64_t rearmOns  = (int64_t) (0.02 * sampleRate);
+
+        const float* mainLp = mainIn.getReadPointer (0);
+        const float* mainRp = mainIn.getReadPointer (1);
+
+        const float* syncL = internal ? mainLp : (scConnected ? scL : nullptr);
+        const float* syncR = internal ? mainRp : (scConnected ? scR : nullptr);
+
+        for (int i = 0; i < numSamples; ++i)
+        {
+            const int64_t abs = blockStartAbs + i;
+
+            if (syncL != nullptr)
+            {
+                const float x = std::max (std::abs (syncL[i]), std::abs (syncR[i]));
+                scFastLevel += (x - scFastLevel) * coefFast;
+                scSlowLevel += (x - scSlowLevel) * coefSlow;
+
+                if (x > scSlowLevel * 4.0f + 0.002f && x > 0.02f
+                    && abs - lastTriggerAbs > rearmTrig)
+                {
+                    scopeTriggerPos.store (abs);
+                    scopeTriggerSeq.fetch_add (1, std::memory_order_release);
+                    lastTriggerAbs = abs;
+                }
+            }
+
+            const float xm = std::max (std::abs (mainLp[i]), std::abs (mainRp[i]));
+            mainFastLevel += (xm - mainFastLevel) * coefFast;
+            mainSlowLevel += (xm - mainSlowLevel) * coefSlow;
+
+            if (xm > mainSlowLevel * 2.5f + 0.002f && xm > 0.02f
+                && abs - lastOnsetAbs > rearmOns)
+            {
+                scopeOnsetPos.store (abs);
+                scopeOnsetSeq.fetch_add (1, std::memory_order_release);
+                lastOnsetAbs = abs;
+            }
+        }
     }
 }
 

@@ -70,6 +70,7 @@ public:
     static constexpr auto scopeWinID  = "scopeWindow";  // time-window preset index
     static constexpr auto scopeZoomID = "scopeZoom";    // 0.25 .. 4.0
     static constexpr auto scopeStackID = "scopeStack";  // Multi view: stacked lanes instead of overlay
+    static constexpr auto scopeSyncID  = "scopeSync";   // trigger-locked scope timebase (SC Sync)
 
     juce::AudioProcessorValueTreeState apvts;
 
@@ -96,6 +97,16 @@ public:
     bool isScopeBeatOffsetValid() const { return scopeBeatOffsetValid.load(); }
     int64_t getScopeTotalWritten() const { return scopeTotalWritten.load(); }
 
+    // Scope-sync events, published by the audio thread. The seq counters
+    // change whenever a new event is published; the positions are absolute
+    // samples (-1 while none has been seen). Trigger = transient on the
+    // detection source (sidechain bus, or main input in internal mode);
+    // onset = level rise on the main input, used for the latency readout.
+    int64_t getScopeTriggerSeq() const { return scopeTriggerSeq.load(); }
+    int64_t getScopeTriggerPos() const { return scopeTriggerPos.load(); }
+    int64_t getScopeOnsetSeq() const   { return scopeOnsetSeq.load(); }
+    int64_t getScopeOnsetPos() const   { return scopeOnsetPos.load(); }
+
     float getGainReductionDb() const { return grDb.load(); }
     bool isSidechainActive() const { return scActive.load(); }
 
@@ -120,6 +131,19 @@ private:
     std::atomic<int64_t> scopeTotalWritten { 0 };
     std::atomic<double> scopeBeatOffset { 0.0 };
     std::atomic<bool> scopeBeatOffsetValid { false };
+
+    // Transient / onset detectors for the scope sync (audio thread only).
+    // Fast level (tau ~1 ms) vs slow level (tau ~150 ms); a transient fires
+    // when the fast level jumps well above the slow one, with re-arm
+    // hysteresis so ringing cannot re-trigger.
+    float scFastLevel = 0.0f, scSlowLevel = 0.0f;
+    float mainFastLevel = 0.0f, mainSlowLevel = 0.0f;
+    int64_t lastTriggerAbs = -1;
+    int64_t lastOnsetAbs = -1;
+    std::atomic<int64_t> scopeTriggerPos { -1 };
+    std::atomic<int64_t> scopeTriggerSeq { 0 };
+    std::atomic<int64_t> scopeOnsetPos { -1 };
+    std::atomic<int64_t> scopeOnsetSeq { 0 };
 
     std::atomic<float> grDb { 0.0f };
     std::atomic<bool> scActive { false };

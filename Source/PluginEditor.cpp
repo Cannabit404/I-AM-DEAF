@@ -19,6 +19,14 @@ namespace
     const juce::Colour windowBg     (0xFF141417);
     const juce::Colour trackBg      (0xFF35353C);
 
+    // Three-band scope colour scheme: main ("bass") = orange, sidechain = red,
+    // cancellation highlight = blue. The accent colours above stay for UI chrome.
+    const juce::Colour traceMain   (0xFFFF9800);  // orange
+    const juce::Colour traceMainLt (0xFFFFCC80);  // light orange
+    const juce::Colour traceSc     (0xFFF44336);  // red
+    const juce::Colour traceScLt   (0xFFEF9A9A);  // light red
+    const juce::Colour cancelCol   (0xFF42A5F5);  // blue cancellation glow
+
     //========================================================================
     // Dark look & feel for all standard buttons
     //========================================================================
@@ -70,10 +78,10 @@ namespace
 
     const Preset factoryPresets[] =
     {
-        { "Default",         -24.0f, 200.0f,   3.0f, 120.0f, 100.0f,  0.0f },
-        { "Vocal Ducker",    -30.0f,  44.0f,   5.0f, 150.0f, 100.0f,  0.0f }, // ~20:1
-        { "Subtle Glue",     -18.0f,  10.0f,  15.0f, 250.0f, 100.0f, -1.0f }, // 2:1
-        { "Pumping",         -36.0f, 200.0f,   1.0f, 400.0f, 100.0f,  0.0f },
+        { "Default",         -24.0f, 632.0f,   3.0f, 120.0f, 100.0f,  0.0f }, // ~400:1
+        { "Vocal Ducker",    -30.0f, 139.0f,   5.0f, 150.0f, 100.0f,  0.0f }, // ~20:1
+        { "Subtle Glue",     -18.0f,  32.0f,  15.0f, 250.0f, 100.0f, -1.0f }, // ~2:1
+        { "Pumping",         -36.0f, 632.0f,   1.0f, 400.0f, 100.0f,  0.0f }, // ~400:1
         { "Limiter",         -42.0f, 999.0f,   2.0f,  80.0f, 100.0f,  2.0f }, // 1:inf
     };
 
@@ -138,11 +146,13 @@ namespace
         bool envelope = false;
         std::vector<float> vals;            // size W (interpolation mode)
         std::vector<float> mins, maxs;      // size W (envelope mode)
+        std::vector<float> cancels;         // size W, summed traces only: 0..1
 
         void prepare (int w, bool env)
         {
             envelope = env;
             vals.assign ((size_t) w, 0.0f);
+            cancels.assign ((size_t) w, 0.0f);
             if (env)
             {
                 mins.assign ((size_t) w, 0.0f);
@@ -191,19 +201,41 @@ namespace
 
                 float mn = std::numeric_limits<float>::max();
                 float mx = -std::numeric_limits<float>::max();
+                float peakL = 0.0f, peakR = 0.0f;
 
                 for (int64_t i = i0; i < i1; ++i)
                 {
-                    const float v = sum ? 0.5f * (src.at (chL, i) + src.at (chR, i))
-                                        : src.at (chL, i);
+                    const float vL = src.at (chL, i);
+                    const float v  = sum ? 0.5f * (vL + src.at (chR, i)) : vL;
+
                     mn = std::min (mn, v);
                     mx = std::max (mx, v);
+
+                    if (sum)
+                    {
+                        peakL = std::max (peakL, std::abs (vL));
+                        peakR = std::max (peakR, std::abs (src.at (chR, i)));
+                    }
                 }
 
                 if (i1 <= i0) { mn = 0.0f; mx = 0.0f; }
 
                 out.mins[(size_t) c] = mn;
                 out.maxs[(size_t) c] = mx;
+
+                if (sum)
+                {
+                    // Cancellation: the mono sum collapses relative to the
+                    // individual channels (L and R out of phase, e.g. kick
+                    // vs. sub/bass). 0 = in phase / mono, 1 = full cancel.
+                    const float denom = (peakL + peakR) * 0.5f;
+                    if (denom > 0.005f)
+                    {
+                        const float sumPeak = std::max (std::abs (mn), std::abs (mx));
+                        out.cancels[(size_t) c] =
+                            juce::jlimit (0.0f, 1.0f, 1.0f - sumPeak / denom);
+                    }
+                }
             }
             else
             {
@@ -211,12 +243,42 @@ namespace
                 const int64_t i = (int64_t) std::floor (p);
                 const float f = (float) (p - (double) i);
 
-                const float v0 = sum ? 0.5f * (src.at (chL, i) + src.at (chR, i))
-                                     : src.at (chL, i);
-                const float v1 = sum ? 0.5f * (src.at (chL, i + 1) + src.at (chR, i + 1))
-                                     : src.at (chL, i + 1);
+                const float vL0 = src.at (chL, i),     vL1 = src.at (chL, i + 1);
+                const float v0  = sum ? 0.5f * (vL0 + src.at (chR, i))     : vL0;
+                const float v1  = sum ? 0.5f * (vL1 + src.at (chR, i + 1)) : vL1;
 
                 out.vals[(size_t) c] = v0 + (v1 - v0) * f;
+
+                if (sum)
+                {
+                    const float vR0 = src.at (chR, i), vR1 = src.at (chR, i + 1);
+                    const float vLc = vL0 + (vL1 - vL0) * f;
+                    const float vRc = vR0 + (vR1 - vR0) * f;
+                    const float denom = std::abs (vLc) + std::abs (vRc);
+
+                    if (denom > 0.01f)
+                        out.cancels[(size_t) c] =
+                            juce::jlimit (0.0f, 1.0f, 1.0f - std::abs (vLc + vRc) / denom);
+                }
+            }
+        }
+
+        // Smooth the cancellation curve (forward + backward EMA) so the glow
+        // band has stable edges instead of flickering column to column.
+        if (sum && W > 0)
+        {
+            float s = out.cancels.front ();
+            for (int c = 0; c < W; ++c)
+            {
+                s = 0.5f * s + 0.5f * out.cancels[(size_t) c];
+                out.cancels[(size_t) c] = s;
+            }
+
+            s = out.cancels.back ();
+            for (int c = W - 1; c >= 0; --c)
+            {
+                s = 0.5f * s + 0.5f * out.cancels[(size_t) c];
+                out.cancels[(size_t) c] = s;
             }
         }
     }
@@ -450,6 +512,7 @@ IAMDeafAudioProcessorEditor::IAMDeafAudioProcessorEditor (IAMDeafAudioProcessor&
       presetsBtn ("Presets"),
       pauseBtn ("Pause"),
       stackBtn ("Stack"),
+      syncBtn ("Sync"),
       scStatusLabel()
 {
     setSize (820, 600);
@@ -509,6 +572,7 @@ IAMDeafAudioProcessorEditor::IAMDeafAudioProcessorEditor (IAMDeafAudioProcessor&
     addAndMakeVisible (ampScaleToggle);
     addAndMakeVisible (pauseBtn);
     addAndMakeVisible (stackBtn);
+    addAndMakeVisible (syncBtn);
     addAndMakeVisible (windowCombo);
 
     // Pause freezes the scope AND enables inspection: wheel-zoom and drag-pan
@@ -531,6 +595,9 @@ IAMDeafAudioProcessorEditor::IAMDeafAudioProcessorEditor (IAMDeafAudioProcessor&
 
     stackBtn.setClickingTogglesState (true);
     stackBtn.setTooltip ("Multi view: show traces as stacked rows instead of overlaying them");
+
+    syncBtn.setClickingTogglesState (true);
+    syncBtn.setTooltip ("SC Sync: lock the scope timebase to sidechain transients (trigger view)");
 
     for (int i = 0; i < numWindowPresets; ++i)
         windowCombo.addItem (windowPresets[i].name, i);
@@ -568,6 +635,7 @@ IAMDeafAudioProcessorEditor::IAMDeafAudioProcessorEditor (IAMDeafAudioProcessor&
     trSideLAtt   = std::make_unique<juce::AudioProcessorValueTreeState::ButtonAttachment> (apvts, IAMDeafAudioProcessor::trSideLID,   trSideLBtn);
     trSideRAtt   = std::make_unique<juce::AudioProcessorValueTreeState::ButtonAttachment> (apvts, IAMDeafAudioProcessor::trSideRID,   trSideRBtn);
     stackAtt     = std::make_unique<juce::AudioProcessorValueTreeState::ButtonAttachment> (apvts, IAMDeafAudioProcessor::scopeStackID, stackBtn);
+    syncAtt      = std::make_unique<juce::AudioProcessorValueTreeState::ButtonAttachment> (apvts, IAMDeafAudioProcessor::scopeSyncID,  syncBtn);
 
     startTimerHz (60);
 }
@@ -614,6 +682,7 @@ void IAMDeafAudioProcessorEditor::updateViewControls()
     trSideLBtn.setEnabled   (multi);
     trSideRBtn.setEnabled   (multi);
     stackBtn.setEnabled     (multi);
+    syncBtn.setEnabled      (!paused);
 
     const bool filterOn = filterOnBtn.getToggleState();
     knobHpf.setEnabled (filterOn);
@@ -652,6 +721,7 @@ void IAMDeafAudioProcessorEditor::resized()
     // ---- Right side ----
     viewToggle.setBounds   (280, 20, 200, 30);
     sourceToggle.setBounds (500, 20, juce::jmin (200, W - 520), 30);
+    syncBtn.setBounds      (708, 20, juce::jmin (100, W - 718), 30);
 
     splitBtn.setBounds   (280, 60, 110, 28);
     bypassBtn.setBounds  (400, 60, 110, 28);
@@ -827,8 +897,8 @@ void IAMDeafAudioProcessorEditor::drawScope (juce::Graphics& g, juce::Rectangle<
     if (view == 0) // ---- Single view ----
     {
         const int baseCh = (source == 0) ? 2 : 4;   // outL / scL
-        const juce::Colour c  = (source == 0) ? accentBlue   : accentGreen;
-        const juce::Colour c2 = (source == 0) ? accentBlueLt : accentGreenLt;
+        const juce::Colour c  = (source == 0) ? traceMain   : traceSc;
+        const juce::Colour c2 = (source == 0) ? traceMainLt : traceScLt;
 
         if (!split)
             traces.push_back ({ baseCh, baseCh + 1, true, 0.0f, -1, c,
@@ -846,12 +916,12 @@ void IAMDeafAudioProcessorEditor::drawScope (juce::Graphics& g, juce::Rectangle<
 
         const Cand cands[] =
         {
-            { trMainSumBtn.getToggleState(), 2, 3, true,  accentBlue,    "Main Sum" },
-            { trSideSumBtn.getToggleState(), 4, 5, true,  accentGreen,   "SC Sum"   },
-            { trMainLBtn.getToggleState(),   2, 2, false, accentBlue,    "Main L"   },
-            { trMainRBtn.getToggleState(),   3, 3, false, accentBlueLt,  "Main R"   },
-            { trSideLBtn.getToggleState(),   4, 4, false, accentGreen,   "SC L"     },
-            { trSideRBtn.getToggleState(),   5, 5, false, accentGreenLt, "SC R"     },
+            { trMainSumBtn.getToggleState(), 2, 3, true,  traceMain,   "Main Sum" },
+            { trSideSumBtn.getToggleState(), 4, 5, true,  traceSc,     "SC Sum"   },
+            { trMainLBtn.getToggleState(),   2, 2, false, traceMain,   "Main L"   },
+            { trMainRBtn.getToggleState(),   3, 3, false, traceMainLt, "Main R"   },
+            { trSideLBtn.getToggleState(),   4, 4, false, traceSc,     "SC L"     },
+            { trSideRBtn.getToggleState(),   5, 5, false, traceScLt,   "SC R"     },
         };
 
         int laneIdx = 0;
@@ -977,6 +1047,62 @@ void IAMDeafAudioProcessorEditor::drawScope (juce::Graphics& g, juce::Rectangle<
             g.drawHorizontalLine ((int) r.getCentreY(), r.getX(), r.getRight());
         }
 
+        // ---- Cancellation glow (summed traces) ----
+        // Subtle blue band wherever L and R cancel each other out (e.g. kick
+        // vs. sub/bass out of phase): the mono sum collapses while the
+        // individual channels stay loud.
+        for (size_t t = 0; t < traces.size(); ++t)
+        {
+            if (!traces[t].sum || cols[t].cancels.empty())
+                continue;
+
+            float top, bandH;
+            if (stack)
+            {
+                top   = r.getY() + laneH * (float) traces[t].lane;
+                bandH = laneH;
+            }
+            else
+            {
+                top   = r.getY();
+                bandH = (float) H;
+            }
+
+            for (int c = 0; c < W; ++c)
+            {
+                const float cancel = cols[t].cancels[(size_t) c];
+                if (cancel < 0.5f)
+                    continue;
+
+                const float strength = juce::jlimit (0.0f, 1.0f, (cancel - 0.5f) * 2.0f);
+                g.setColour (cancelCol.withAlpha (0.06f + 0.10f * strength));
+                g.fillRect ((float) (area.getX() + c), top, 1.0f, bandH);
+            }
+        }
+
+        // ---- SC Sync trigger marker ----
+        const bool syncOn = getParamValue (IAMDeafAudioProcessor::scopeSyncID) >= 0.5f;
+
+        if (!paused && syncOn && scTriggerAbs >= 0 && nSamples >= 1.0)
+        {
+            const float x = r.getX()
+                          + (float) (((double) scTriggerAbs - startAbs) / nSamples
+                                     * (double) r.getWidth());
+
+            if (x >= r.getX() && x <= r.getRight())
+            {
+                g.setColour (juce::Colours::white.withAlpha (0.30f));
+                g.drawLine (x, r.getY(), x, r.getBottom(), 1.0f);
+
+                juce::Path tri;
+                tri.addTriangle (x - 4.0f, r.getY() + 1.0f,
+                                 x + 4.0f, r.getY() + 1.0f,
+                                 x,        r.getY() + 7.0f);
+                g.setColour (juce::Colours::white.withAlpha (0.5f));
+                g.fillPath (tri);
+            }
+        }
+
         // ---- Traces ----
         auto drawOneTrace = [&] (size_t t)
         {
@@ -1095,6 +1221,17 @@ void IAMDeafAudioProcessorEditor::drawScope (juce::Graphics& g, juce::Rectangle<
                     juce::Justification::left);
     }
 
+    // SC Sync latency readout (SC transient -> main onset, median of recent)
+    if (!paused && getParamValue (IAMDeafAudioProcessor::scopeSyncID) >= 0.5f)
+    {
+        g.setColour (juce::Colours::white.withAlpha (0.45f));
+        g.setFont (juce::Font (juce::FontOptions (10.0f)));
+        g.drawText (latencyValid ? ("SC -> Main: " + juce::String (latencyMs, 1) + " ms")
+                                 : "SC -> Main: measuring...",
+                    (int) (r.getX() + 8), (int) (r.getY() + 20), 220, 13,
+                    juce::Justification::left);
+    }
+
     // Auto-scale readout (bottom left, Auto mode, non-stack)
     if (!dBMode && !stack)
     {
@@ -1183,7 +1320,7 @@ void IAMDeafAudioProcessorEditor::drawScopeGrid (juce::Graphics& g, const juce::
             const float x = xOf ((double) s);
 
             g.setColour (juce::Colours::white.withAlpha (0.08f));
-            g.drawVerticalLine ((int) x, r.getY(), r.getBottom());
+            g.drawLine (x, r.getY(), x, r.getBottom(), 1.0f);   // antialiased: no pixel snapping
 
             const int msAgo = (int) std::llround ((double) (last - s) / sr * 1000.0);
             g.setColour (juce::Colours::white.withAlpha (0.35f));
@@ -1205,7 +1342,7 @@ void IAMDeafAudioProcessorEditor::drawScopeGrid (juce::Graphics& g, const juce::
             const bool isBar = (k % 4) == 0;
 
             g.setColour (juce::Colours::white.withAlpha (isBar ? 0.18f : 0.08f));
-            g.drawVerticalLine ((int) x, r.getY(), r.getBottom());
+            g.drawLine (x, r.getY(), x, r.getBottom(), 1.0f);   // antialiased: no pixel snapping
 
             if (isBar)
             {
@@ -1252,12 +1389,19 @@ double IAMDeafAudioProcessorEditor::windowPresetSeconds (int presetIndex) const
     const auto& p = windowPresets[presetIndex];
 
     if (p.beats > 0.0)
-    {
-        const double bpm = hostBpm.hasValue() ? *hostBpm : 120.0;
-        return p.beats * 60.0 / juce::jmax (20.0, bpm);
-    }
+        return p.beats * 60.0 / juce::jmax (20.0, effectiveBpm ());
 
     return p.ms * 0.001;
+}
+
+double IAMDeafAudioProcessorEditor::effectiveBpm() const
+{
+    // While paused the tempo frozen at pause time wins, so beat-based window
+    // sizes cannot jump when the live transport changes or stops.
+    if (paused && frozenBpm.hasValue())
+        return *frozenBpm;
+
+    return hostBpm.hasValue() ? *hostBpm : 120.0;
 }
 
 int IAMDeafAudioProcessorEditor::currentWindowSamples() const
@@ -1571,34 +1715,92 @@ void IAMDeafAudioProcessorEditor::timerCallback()
             hostPlaying = info->getIsPlaying();
         }
 
-    // Frame dt for the timebase follower.
+    // Frame dt for the timebase follower (smoothed: jittery frame times would
+    // otherwise modulate the follower speed and shimmer the grid lines).
     const int64_t nowNs = std::chrono::duration_cast<std::chrono::nanoseconds>
         (std::chrono::steady_clock::now ().time_since_epoch ()).count ();
-    double dt = 0.016;
+    double dtRaw = 0.016;
     if (lastTickNs != 0)
-        dt = juce::jlimit (0.001, 0.1, (double) (nowNs - lastTickNs) * 1e-9);
+        dtRaw = juce::jlimit (0.001, 0.1, (double) (nowNs - lastTickNs) * 1e-9);
     lastTickNs = nowNs;
+
+    dtSmoothed = (dtSmoothed <= 0.0) ? dtRaw : dtSmoothed * 0.8 + dtRaw * 0.2;
 
     if (!paused)
     {
         updateMirror();
         displayWindow = currentWindowSamples();
 
-        // Smoothed timebase: the display head follows the audio write head
-        // with a ~25 ms time constant, so the waveform glides instead of
-        // stepping in audio-block increments. Snap on big jumps (first frame,
-        // sample-rate change, long stalls).
-        const double head = (double) audioProcessor.getScopeTotalWritten();
-        const double alpha = 1.0 - std::exp (-dt / 0.025);
+        // ---- SC Sync event bookkeeping ----
+        const int64_t head = audioProcessor.getScopeTotalWritten ();
 
-        if (!dispInit || std::abs (head - dispTotal) > 16384.0)
+        if (head < prevHeadSeen)   // prepareToPlay reset the counters
         {
-            dispTotal = head;
+            lastSyncTriggerSeq = -1;
+            lastSyncOnsetSeq = -1;
+            scTriggerAbs = -1;
+            latencyTriggerAbs = -1;
+            pendingLatency.clear ();
+            latencyValid = false;
+        }
+        prevHeadSeen = head;
+
+        const int64_t trigSeq = audioProcessor.getScopeTriggerSeq ();
+        if (trigSeq != lastSyncTriggerSeq)
+        {
+            lastSyncTriggerSeq = trigSeq;
+            scTriggerAbs      = audioProcessor.getScopeTriggerPos ();
+            latencyTriggerAbs = scTriggerAbs;
+        }
+
+        const int64_t onsetSeq = audioProcessor.getScopeOnsetSeq ();
+        if (onsetSeq != lastSyncOnsetSeq)
+        {
+            lastSyncOnsetSeq = onsetSeq;
+            const int64_t onPos = audioProcessor.getScopeOnsetPos ();
+
+            if (latencyTriggerAbs >= 0 && onPos >= latencyTriggerAbs
+                && onPos - latencyTriggerAbs < (int64_t) (0.1 * audioProcessor.getSampleRate ()))
+            {
+                pendingLatency.push_back (onPos - latencyTriggerAbs);
+                if (pendingLatency.size () > 8)
+                    pendingLatency.erase (pendingLatency.begin ());
+
+                latencyTriggerAbs = -1;   // consumed by this onset
+
+                std::vector<int64_t> sorted = pendingLatency;
+                std::sort (sorted.begin (), sorted.end ());
+                latencyMs = (double) sorted[sorted.size () / 2]
+                          / audioProcessor.getSampleRate () * 1000.0;
+                latencyValid = true;
+            }
+        }
+
+        // ---- Timebase follower ----
+        // Free-scroll: the display right edge follows the audio write head.
+        // SC Sync: the right edge locks so the newest transient sits 25% from
+        // the left; falls back to free-scroll without a recent transient.
+        const bool syncOn = getParamValue (IAMDeafAudioProcessor::scopeSyncID) >= 0.5f;
+        const double ringLen = (double) audioProcessor.getScopeRingLength ();
+
+        double rightTarget = (double) head;
+        if (syncOn && scTriggerAbs >= 0
+            && (double) (head - scTriggerAbs) < ringLen * 0.9)
+            rightTarget = (double) scTriggerAbs + 0.75 * (double) displayWindow;
+
+        // Snap on big jumps (first frame, sample-rate change, long stalls).
+        // Sync locks with a snappier time constant, free-scroll glides.
+        const double tau = syncOn ? 0.015 : 0.030;
+        const double alpha = 1.0 - std::exp (-dtSmoothed / tau);
+
+        if (!dispInit || std::abs (rightTarget - dispTotal) > 16384.0)
+        {
+            dispTotal = rightTarget;
             dispInit = true;
         }
         else
         {
-            dispTotal += (head - dispTotal) * alpha;
+            dispTotal += (rightTarget - dispTotal) * alpha;
         }
     }
     else

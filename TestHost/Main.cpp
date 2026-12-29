@@ -192,8 +192,8 @@ namespace
     // compared with the 3 ms attack, so the follower settles near the peak
     // of the square: the detector reads about -6 dBFS rather than the true
     // -9.03 dBFS RMS. With Threshold -24 and Ratio 200 (real ratio
-    // 1 + 20^2 = 401) that predicts a steady-state gain reduction of about
-    // 17.9 dB; the measured value sits in the 12..18 dB window below.
+    // 1 + 200^2/1000 = 41) that predicts a steady-state gain reduction of
+    // about 17.6 dB; the measured value sits in the 12..18 dB window below.
 
     void testInternalTrigger (juce::AudioPluginInstance& inst)
     {
@@ -577,7 +577,7 @@ namespace
         eng.reset();
         eng.sampleRate      = testSampleRate;
         eng.thresholdDb     = -24.0f;
-        eng.ratio           = 1.0f + (200.0f / 10.0f) * (200.0f / 10.0f); // param 200 -> 401
+        eng.ratio           = 1.0f + 200.0f * 200.0f / 1000.0f; // param 200 -> 41
         eng.attackMs        = 3.0f;
         eng.releaseMs       = 120.0f;
         eng.useRms          = true;
@@ -667,7 +667,7 @@ namespace
             { "Threshold", "Ratio", "Attack", "Release", "Detection", "Trigger",
               "Filter On", "SC HPF", "SC LPF", "Mix", "Output", "Bypass",
               "Scope Grid", "Scope Amp Scale", "Scope Window", "Scope Zoom",
-              "Scope Stack" };
+              "Scope Stack", "Scope Sync" };
 
         for (const auto& name : expected)
             check (findParam (inst, name) != nullptr, name + " is exposed to the host");
