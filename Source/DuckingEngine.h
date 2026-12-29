@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 
 //==============================================================================
@@ -36,6 +37,9 @@ struct DuckingEngine
     float  frontCutMs  = 0.0f;        // > 0: max hold per engagement - the duck
                                       // never stays engaged longer than this
                                       // (0 = off)
+    float  tailOffsetMs = 0.0f;       // manual fine-tune: shifts the predicted
+                                      // sample end (and thus the cut boundary)
+                                      // in ms steps, +/- range
 
     //--------------------------------------------------------------------------
     // State
@@ -56,11 +60,21 @@ struct DuckingEngine
     bool    rawWasActive      = true; // previous raw-active state (hit detection)
     uint64_t forceStartCount  = 0;    // monotonic: UI flash diagnostic, survives reset()
 
-    // Cut causes: 0 none, 1 front cut, 2 silent-tail cap, 3 safety release
-    // (next onset arrived while the previous duck was still engaged).
+    // Cut causes: 0 none, 1 front cut, 2 tail cut (predicted or silent),
+    // 3 safety release (next onset arrived while the previous duck was
+    // still engaged).
     uint8_t forceSource = 0;
     uint8_t latchedBy   = 0;
     bool    forceSafety = false;   // mid safety-release glide (5 ms)
+
+    // Tempo prediction: onset tracking + median hit-duration ring. The
+    // predicted sample end (onset + median D + offset) is where the Tail
+    // Cut boundary lands TailCut ms BEFORE - the cut runs right-to-left.
+    int64_t lastOnsetSample = -1;
+    int64_t prevOnsetSample = -1;
+    std::array<int64_t, 16> hitDurs {};
+    int     hitDurCount    = 0;
+    int64_t medianHitDur   = -1;
 
     void reset()
     {
@@ -75,10 +89,36 @@ struct DuckingEngine
         tailCutLatched = false;
         forcedGainDb = 0.0f;
         trigRawLevel = 0.0f;
-        rawWasActive = true;
+        rawWasActive = false;   // a signal at t=0 is an onset, not "already active"
         forceSource = 0;
         latchedBy = 0;
         forceSafety = false;
+        lastOnsetSample = -1;
+        prevOnsetSample = -1;
+        hitDurCount = 0;
+        medianHitDur = -1;
+    }
+
+    // Records one completed hit's duration and refreshes the median.
+    void pushHitDur (int64_t d)
+    {
+        if (d <= 0)
+            return;
+
+        if (hitDurCount < (int) hitDurs.size ())
+            hitDurs[(size_t) hitDurCount++] = d;
+        else
+        {
+            for (size_t i = 1; i < hitDurs.size (); ++i)
+                hitDurs[i - 1] = hitDurs[i];
+            hitDurs[hitDurs.size () - 1] = d;
+        }
+
+        std::array<int64_t, 16> sorted {};
+        for (int i = 0; i < hitDurCount; ++i)
+            sorted[(size_t) i] = hitDurs[(size_t) i];
+        std::sort (sorted.begin (), sorted.begin () + hitDurCount);
+        medianHitDur = sorted[(size_t) (hitDurCount / 2)];
     }
 
     //--------------------------------------------------------------------------
@@ -99,7 +139,8 @@ struct DuckingEngine
     //   gainDbOut     - per-sample ducking gain in dB (<= 0)
     //   cutFlagsOut   - per-sample cut flags (paused-preview shading):
     //     0x01 front cut acting (force or latch), 0x02 tail/safety acting,
-    //     0x04 front budget counting, 0x08 tail budget counting
+    //     0x04 front budget counting, 0x08 tail budget counting,
+    //     0x10 the truncated tail the predicted cut eats right-to-left
     void processSpan (const float* dryL, const float* dryR,
                       const float* scL, const float* scR,
                       int numSamples,
@@ -151,6 +192,7 @@ struct DuckingEngine
         // The safety release (next onset) uses a faster ~5 ms glide.
         const float forceCoef    = 1.0f - std::exp (-1.0f / (float) (0.008 * sampleRate));
         const float safetyCoef   = 1.0f - std::exp (-1.0f / (float) (0.005 * sampleRate));
+        const int64_t glideSamples = (int64_t) (0.008 * sampleRate);
         const int64_t tailCutSamples =
             (int64_t) (tailCutMs * 0.001 * sampleRate);
         const int64_t frontCutSamples =
@@ -265,14 +307,34 @@ struct DuckingEngine
                     {
                         releaseStartSample = -1;
 
+                        prevOnsetSample = lastOnsetSample;
+                        lastOnsetSample = sampleCounter;   // hit start
+
                         // Tail Cut part (b) - SAFETY RELEASE: a new onset
                         // arrives while the previous duck is still engaged
                         // (e.g. the next beat's sidechain stays below
                         // threshold while the old duck still rings). Cut it
                         // now with a fast click-free glide so nothing bleeds
                         // into the next beat.
-                        if (tailCutMs > 0.0f && !forceActive && !tailCutLatched
-                            && std::abs (gainDb) > 0.01f)
+                        bool safety = tailCutMs > 0.0f && !forceActive
+                                    && !tailCutLatched && std::abs (gainDb) > 0.01f;
+
+                        // With prediction history, the previous hit's
+                        // predicted unity moment usually lands BEFORE this
+                        // onset - then the predicted right-to-left cut
+                        // already prevents the bleed and no safety release
+                        // is needed.
+                        if (safety && medianHitDur > 0 && prevOnsetSample >= 0)
+                        {
+                            const int64_t prevUnity =
+                                prevOnsetSample + medianHitDur
+                                + (int64_t) (tailOffsetMs * 0.001 * sampleRate)
+                                - tailCutSamples - glideSamples;
+                            if (prevUnity <= sampleCounter)
+                                safety = false;
+                        }
+
+                        if (safety)
                         {
                             forceActive  = true;
                             forceSafety  = true;
@@ -291,13 +353,31 @@ struct DuckingEngine
                 else if (releaseStartSample < 0)
                 {
                     releaseStartSample = sampleCounter;
+
+                    // Hit ended: record its duration for the prediction.
+                    if (tailCutMs > 0.0f && lastOnsetSample >= 0)
+                        pushHitDur (releaseStartSample - lastOnsetSample);
                 }
                 rawWasActive = rawActive;
+
+                // Tempo prediction: predicted sample end = last onset +
+                // median hit duration + manual offset. The Tail Cut boundary
+                // lands TailCut ms (+ 8 ms glide) BEFORE that end - the cut
+                // runs right-to-left into the sample.
+                int64_t predEnd = -1;
+                if (tailCutMs > 0.0f && lastOnsetSample >= 0 && medianHitDur > 0)
+                    predEnd = lastOnsetSample + medianHitDur
+                            + (int64_t) (tailOffsetMs * 0.001 * sampleRate);
+
+                const int64_t predForceAt  = predEnd - tailCutSamples - glideSamples;
+                const bool predExpired = predEnd > 0 && sampleCounter >= predForceAt;
 
                 const bool holdExpired = frontCutMs > 0.0f
                     && engagementStartSample >= 0
                     && sampleCounter - engagementStartSample >= frontCutSamples;
-                const bool tailExpired = tailCutMs > 0.0f
+                // Retroactive after-end cap: fallback only while the
+                // prediction has no history yet.
+                const bool tailExpired = tailCutMs > 0.0f && predEnd < 0
                     && releaseStartSample >= 0
                     && sampleCounter - releaseStartSample >= tailCutSamples;
 
@@ -306,7 +386,7 @@ struct DuckingEngine
                 // re-trigger from it every sample after a completed cut
                 // (sawtooth re-ducking).
                 if (!forceActive && !tailCutLatched
-                    && (holdExpired || tailExpired)
+                    && (holdExpired || predExpired || tailExpired)
                     && std::abs (gainDb) > 0.01f)
                 {
                     forceActive  = true;
@@ -352,6 +432,9 @@ struct DuckingEngine
                         && releaseStartSample >= 0
                         && sampleCounter - releaseStartSample < tailCutSamples)
                         f |= 0x08;
+                    if (tailCutMs > 0.0f && predEnd > 0
+                        && sampleCounter >= predForceAt && sampleCounter < predEnd)
+                        f |= 0x10;   // the truncated tail (cut runs into it)
 
                     cutFlagsOut[i] = f;
                 }

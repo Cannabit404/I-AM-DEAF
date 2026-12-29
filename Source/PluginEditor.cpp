@@ -602,6 +602,8 @@ IAMDeafAudioProcessorEditor::IAMDeafAudioProcessorEditor (IAMDeafAudioProcessor&
       measureBtn ("Measure"),
       alignBtn ("Align"),
       matrixBtn ("Matrix"),
+      btnTailBack ("◀"),
+      btnTailFwd  ("▶"),
       scStatusLabel()
 {
     setSize (820, 600);
@@ -633,7 +635,36 @@ IAMDeafAudioProcessorEditor::IAMDeafAudioProcessorEditor (IAMDeafAudioProcessor&
     filterOnBtn.setButtonText ("Sidechain Filter");
     filterOnBtn.setClickingTogglesState (true);
 
-    knobTail.setTooltip ("Tail Cut: caps the release tail from the moment the sidechain sample/trigger ENDS (budget runs from the end, 0 = off).");
+    addAndMakeVisible (btnTailBack);
+    addAndMakeVisible (btnTailFwd);
+    addAndMakeVisible (tailOffsetLabel);
+
+    // Predicted-end fine-tune: each click shifts the sample end (and thus
+    // the Tail Cut boundary) by 1 ms in steps.
+    auto nudgeOffset = [this] (int deltaMs)
+    {
+        auto* f = dynamic_cast<juce::AudioParameterFloat*>
+                  (apvts.getParameter (IAMDeafAudioProcessor::tailOffID));
+        if (f == nullptr)
+            return;
+
+        const float v = juce::jlimit (-200.0f, 200.0f, f->get () + (float) deltaMs);
+        f->beginChangeGesture ();
+        f->setValueNotifyingHost (f->convertTo0to1 (v));
+        f->endChangeGesture ();
+    };
+    btnTailBack.onClick = [nudgeOffset] { nudgeOffset (-1); };
+    btnTailFwd.onClick  = [nudgeOffset] { nudgeOffset (+1); };
+    btnTailBack.setTooltip ("Shift the predicted sample end 1 ms EARLIER (fine-tune the Tail Cut boundary).");
+    btnTailFwd.setTooltip  ("Shift the predicted sample end 1 ms LATER (fine-tune the Tail Cut boundary).");
+
+    tailOffsetLabel.setFont (juce::Font (juce::FontOptions (9.0f)));
+    tailOffsetLabel.setColour (juce::Label::textColourId, juce::Colours::grey);
+    tailOffsetLabel.setJustificationType (juce::Justification::centredRight);
+    tailOffsetLabel.setText ("+0 ms", juce::dontSendNotification);
+    tailOffsetLabel.setTooltip ("Predicted-end offset (ms): moves the Tail Cut boundary with the arrows.");
+
+    knobTail.setTooltip ("Tail Cut: duck ends X ms BEFORE the predicted sample end (measured from your loop's hit timing); falls back to the after-end cap until history exists.");
     knobFront.setTooltip ("Front Cut: max hold per engagement - ducking never stays engaged longer than this (0 = off). Re-arms when the level drops below threshold.");
 
     // ---- Right side ----
@@ -872,6 +903,15 @@ void IAMDeafAudioProcessorEditor::updateViewControls()
 
     const bool scActive = audioProcessor.isSidechainActive();
 
+    // Offset readout only on change.
+    const int offNow = (int) std::lround (getParamValue (IAMDeafAudioProcessor::tailOffID));
+    if (offNow != vcLastOffset)
+    {
+        vcLastOffset = offNow;
+        tailOffsetLabel.setText ((offNow > 0 ? "+" : "") + juce::String (offNow) + " ms",
+                                 juce::dontSendNotification);
+    }
+
     // Status text only on change (avoids per-tick allocations).
     const int state = (multi ? 1 : 0) | (filterOn ? 2 : 0) | (scActive ? 4 : 0);
     if (state != vcLastState)
@@ -894,14 +934,19 @@ void IAMDeafAudioProcessorEditor::resized()
 
     detectionToggle.setBounds (20, 140, 220, 26);
 
-    // 4-across row: Attack / Release / Front Cut / Tail Cut (new knob).
-    // Front Cut sits in the old Tail Cut slot: it carries the from-start
-    // (max-hold) behavior the old knob had; Tail Cut is the new knob with
-    // the budget running from the sample END.
-    knobAttack.setBounds  (20,  176, 52, 88);
-    knobRelease.setBounds (76,  176, 52, 88);
-    knobFront.setBounds   (132, 176, 52, 88);
-    knobTail.setBounds    (188, 176, 52, 88);
+    // 4-across row: Attack / Release / Front Cut / Tail Cut. Front Cut sits
+    // in the old Tail Cut slot (from-start max-hold behavior); Tail Cut is
+    // the predicted right-to-left cut. Row shrunk to 76 px to make room for
+    // the offset-arrow strip below the Tail Cut column.
+    knobAttack.setBounds  (20,  176, 52, 76);
+    knobRelease.setBounds (76,  176, 52, 76);
+    knobFront.setBounds   (132, 176, 52, 76);
+    knobTail.setBounds    (188, 176, 52, 76);
+
+    // Predicted-end fine-tune strip: readout + 1 ms step arrows.
+    tailOffsetLabel.setBounds (140, 252, 44, 18);
+    btnTailBack.setBounds     (186, 252, 26, 18);
+    btnTailFwd.setBounds      (214, 252, 26, 18);
 
     triggerToggle.setBounds (20, 272, 220, 26);
 
@@ -1953,7 +1998,7 @@ void IAMDeafAudioProcessorEditor::runPreview()
     const double sr = audioProcessor.getSampleRate();
 
     // Re-render only when a relevant setting changed.
-    std::array<float, 15> now{};
+    std::array<float, 16> now{};
     now[0]  = getParamValue (IAMDeafAudioProcessor::thresholdID);
     now[1]  = getParamValue (IAMDeafAudioProcessor::ratioID);
     now[2]  = getParamValue (IAMDeafAudioProcessor::attackID);
@@ -1969,6 +2014,7 @@ void IAMDeafAudioProcessorEditor::runPreview()
     now[12] = audioProcessor.isSidechainActive() ? 1.0f : 0.0f;
     now[13] = getParamValue (IAMDeafAudioProcessor::tailCutID);
     now[14] = getParamValue (IAMDeafAudioProcessor::frontCutID);
+    now[15] = getParamValue (IAMDeafAudioProcessor::tailOffID);
 
     if (previewCacheValid && previewSrCache == sr
         && std::equal (now.begin(), now.end(), previewParamCache.begin()))
@@ -2008,6 +2054,7 @@ void IAMDeafAudioProcessorEditor::runPreview()
     eng.scAvailable     = now[12] >= 0.5f;
     eng.tailCutMs       = now[13];
     eng.frontCutMs      = now[14];
+    eng.tailOffsetMs    = now[15];
 
     eng.processSpan (dryL, dryR, scL, scR, frozenLen,
                      previewOutL.data(), previewOutR.data(),

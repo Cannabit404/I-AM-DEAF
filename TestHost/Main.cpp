@@ -97,6 +97,7 @@ namespace
     const juce::NormalisableRange<float> outputRange    (-24.0f, 24.0f, 0.1f);
     const juce::NormalisableRange<float> tailCutRange   (0.0f, 500.0f, 1.0f, 0.3f);
     const juce::NormalisableRange<float> frontCutRange  (0.0f, 500.0f, 1.0f, 0.3f);
+    const juce::NormalisableRange<float> tailOffRange   (-200.0f, 200.0f, 1.0f);
 
     // The processor overrides getBypassParameter(), so the VST3 wrapper does
     // NOT add its own 'byps' bool - the plugin's "Bypass" (hashed id) is the
@@ -152,6 +153,7 @@ namespace
         else if (name == "Output")     normalised = outputRange.convertTo0to1 (actualValue);
         else if (name == "Tail Cut")   normalised = tailCutRange.convertTo0to1 (actualValue);
         else if (name == "Front Cut")  normalised = frontCutRange.convertTo0to1 (actualValue);
+        else if (name == "Tail Offset") normalised = tailOffRange.convertTo0to1 (actualValue);
         else if (name == "Filter On" || name == "Bypass")
             normalised = actualValue > 0.5f ? 1.0f : 0.0f;
         else
@@ -818,6 +820,71 @@ namespace
                "front cut flag reaches the preview shading");
         check ((tailFlags  & 0x02) != 0,
                "tail cut flag reaches the preview shading");
+
+        // ---- Case 4: tempo prediction (right-to-left cut) + offset ----
+        // Periodic hits: hit 1 measures the duration, hit 2 gets the
+        // predicted cut TailCut ms BEFORE its predicted end. The offset
+        // arrows shift that boundary in ms steps.
+        auto runPattern = [&] (float tailCutMs, float offsetMs)
+            -> std::pair<double, double>
+        {
+            inst.releaseResources();
+            inst.prepareToPlay (testSampleRate, blockSize);
+
+            setParam (inst, "Trigger",   0.0f);
+            setParam (inst, "Threshold", -24.0f);
+            setParam (inst, "Ratio",     200.0f);
+            setParam (inst, "Detection", 1.0f);
+            setParam (inst, "Filter On", 0.0f);
+            setParam (inst, "Attack",    3.0f);
+            setParam (inst, "Release",   1000.0f);
+            setParam (inst, "Mix",       100.0f);
+            setParam (inst, "Output",    0.0f);
+            setParam (inst, "Bypass",    0.0f);
+            setParam (inst, "Tail Cut",  tailCutMs);
+            setParam (inst, "Front Cut", 0.0f);
+            setParam (inst, "Tail Offset", offsetMs);
+
+            juce::MidiBuffer midi;
+            juce::AudioBuffer<float> buf (4, blockSize);
+            double block4Rms = 0.0, first40Rms = 0.0;
+
+            for (int b = 0; b < numBlocks; ++b)
+            {
+                buf.clear();
+                fillSine (buf, { 0, 1 }, 0.0316f, 440.0);
+                if (b < 2 || (b >= 3 && b < 5))       // hit 1: 0-1, hit 2: 3-4
+                    fillSine (buf, { 2, 3 }, 0.5f, 440.0);
+
+                inst.processBlock (buf, midi);
+
+                if (b == 4)
+                    block4Rms = rmsDbOf (buf.getReadPointer (0), blockSize);
+                if (b == 3)
+                    first40Rms = rmsDbOf (buf.getReadPointer (0),
+                                          (int) (0.04 * testSampleRate));
+            }
+
+            return { block4Rms, first40Rms };
+        };
+
+        const auto predOn   = runPattern (200.0f, 0.0f);
+        const auto predOff  = runPattern (0.0f,   0.0f);
+        const auto offNeg   = runPattern (200.0f, -100.0f);
+
+        std::printf ("  predicted hit2 late, cut on : %6.2f dBFS\n", predOn.first);
+        std::printf ("  predicted hit2 late, cut off: %6.2f dBFS\n", predOff.first);
+        std::printf ("  hit2 first 40 ms, off 0/-100 : %6.2f / %6.2f dBFS\n",
+                     predOn.second, offNeg.second);
+
+        check (std::abs (inRms - predOn.first) < 0.5,
+               "prediction cuts hit 2 before its predicted end");
+        check (inRms - predOff.first > 7.0,
+               "without Tail Cut hit 2 stays ducked to the end");
+        check (offNeg.second - predOn.second > 3.0,
+               "offset -100 ms moves the cut 100 ms earlier");
+        check (inRms - predOn.second > 5.0,
+               "offset 0 keeps the duck over hit 2's first 40 ms");
     }
 
     //==============================================================================
@@ -837,7 +904,7 @@ namespace
         const juce::StringArray expected
             { "Threshold", "Ratio", "Attack", "Release", "Detection", "Trigger",
               "Filter On", "SC HPF", "SC LPF", "Mix", "Output", "Tail Cut",
-              "Front Cut", "Bypass",
+              "Front Cut", "Tail Offset", "Bypass",
               "Scope Grid", "Scope Amp Scale", "Scope Window", "Scope Zoom",
               "Scope Stack", "Scope Sync", "Matrix FX" };
 
