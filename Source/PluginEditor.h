@@ -107,7 +107,8 @@ private:
     void clampPausedView();    // keep the paused window inside the frozen data
     double pausedWindowSamples() const;
     void updateMatrix (double dt);
-    void drawMatrixBackground (juce::Graphics& g, const juce::Rectangle<int> area) const;
+    void drawMatrixRain (juce::Graphics& g);
+    void buildHexSkin ();
 
     IAMDeafAudioProcessor& audioProcessor;
     juce::AudioProcessorValueTreeState& apvts;
@@ -178,9 +179,11 @@ private:
     bool previewCacheValid = false;
 
     std::vector<float> laneScales;   // per-lane Auto scale (stack mode), smoothed
+    int vcLastState = -1;            // updateViewControls change tracking
 
-    // Matrix FX: optional animated scope background (purple hexagon pattern +
-    // falling green glyphs). Off by default - it costs CPU.
+    // Matrix FX: optional animated glyph rain around the controls (never
+    // inside the scope - the scope's opaque background paints over it) plus
+    // an always-on purple hexagon skin. Off-by-default rain costs CPU.
     struct MatrixColumn
     {
         bool active = false;
@@ -189,10 +192,29 @@ private:
         int trailLen = 0;
         float spawnIn = 0.0f;
         float mutateIn = 0.0f;
-        std::vector<char> chars;
+        std::vector<uint8_t> chars;  // glyph-table indices
     };
     std::vector<MatrixColumn> matrixCols;
     juce::Random matrixRng;
+    juce::Font rainFont;
+    bool rainKatakana = true;
+
+    // Cached purple hexagon skin (rebuilt on resize only).
+    std::unique_ptr<juce::Image> hexSkin;
+    int hexSkinW = 0, hexSkinH = 0;
+
+    // Stopped-transport freeze: while the host is stopped and the write head
+    // is static, the whole render timebase is cached so the grid cannot
+    // wobble no matter what the host's playhead info does.
+    bool stoppedFrozen = false;
+    int stoppedTicks = 0;
+    double stoppedStartAbs = 0.0;
+    int stoppedN = 0;
+    double stoppedBpm = 0.0;
+    double stoppedBeatOff = 0.0;
+    bool stoppedBeatValid = false;
+    bool stoppedCacheValid = false;
+    int lastTimerRate = 0;
 
     // Host transport (refreshed by the timer; empty when the host gives none)
     juce::Optional<double> hostBpm;

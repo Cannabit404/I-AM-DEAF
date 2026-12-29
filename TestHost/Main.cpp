@@ -655,20 +655,19 @@ namespace
     //==============================================================================
     // Test G: tail cut.
     //
-    // With Tail Cut active, ducking is force-released once the budget from
-    // the event's start ran out - even while the sidechain stays loud, so a
-    // long sample cannot hold the duck. Without it, a sustained sidechain
-    // holds the duck indefinitely (the release phase never begins).
+    // The tail-cut budget starts when the trigger ENDS (level drops below
+    // threshold). A burst of loud sidechain followed by silence: with a slow
+    // release the duck is still active long after the trigger ended; with
+    // Tail Cut active the gain must be back at unity within the budget.
 
     void testTailCut (juce::AudioPluginInstance& inst)
     {
-        section ("Test G: tail cut limits the ducking event");
+        section ("Test G: tail cut caps the ducking tail");
 
-        constexpr int numBlocks = 5;   // ~466 ms at 44.1 kHz
+        constexpr int numBlocks = 6;   // 2 burst blocks + 4 silence blocks
 
-        // Feeds a sustained loud sidechain and returns the last block's RMS
-        // (comfortably past budget + glide for any Tail Cut <= 200 ms).
-        auto sustainedRms = [&] (float tailCutMs) -> double
+        // Returns the last block's RMS (comfortably past burst end + budget).
+        auto runCase = [&] (float tailCutMs) -> double
         {
             inst.releaseResources();
             inst.prepareToPlay (testSampleRate, blockSize);
@@ -679,7 +678,7 @@ namespace
             setParam (inst, "Detection", 1.0f);    // RMS
             setParam (inst, "Filter On", 0.0f);
             setParam (inst, "Attack",    3.0f);
-            setParam (inst, "Release",   1000.0f); // slow: without cut the duck holds
+            setParam (inst, "Release",   1000.0f); // slow: the tail drags without cut
             setParam (inst, "Mix",       100.0f);
             setParam (inst, "Output",    0.0f);
             setParam (inst, "Bypass",    0.0f);
@@ -687,29 +686,35 @@ namespace
 
             juce::MidiBuffer midi;
             juce::AudioBuffer<float> buf (4, blockSize);
+            double lastRms = 0.0;
 
             for (int b = 0; b < numBlocks; ++b)
             {
                 buf.clear();
-                fillSine (buf, { 0, 1 }, 0.0316f, 440.0); // quiet main (-33 dBFS RMS)
-                fillSine (buf, { 2, 3 }, 0.5f, 440.0);    // sustained loud sidechain
+                fillSine (buf, { 0, 1 }, 0.0316f, 440.0);   // quiet main
+                if (b < 2)
+                    fillSine (buf, { 2, 3 }, 0.5f, 440.0);  // trigger burst
+
                 inst.processBlock (buf, midi);
+
+                if (b == numBlocks - 1)
+                    lastRms = rmsDbOf (buf.getReadPointer (0), blockSize);
             }
 
-            return rmsDbOf (buf.getReadPointer (0), blockSize);
+            return lastRms;
         };
 
-        const double inRms     = -33.01;
-        const double outNoCut  = sustainedRms (0.0f);
-        const double outCut    = sustainedRms (200.0f);
+        const double inRms    = -33.01;
+        const double outNoCut = runCase (0.0f);
+        const double outCut   = runCase (100.0f);
 
         std::printf ("  last-block RMS, Tail Cut off    : %6.2f dBFS\n", outNoCut);
-        std::printf ("  last-block RMS, Tail Cut 200 ms : %6.2f dBFS\n", outCut);
+        std::printf ("  last-block RMS, Tail Cut 100 ms : %6.2f dBFS\n", outCut);
 
-        check (inRms - outNoCut > 10.0,
-               "without Tail Cut a sustained sidechain holds the duck");
+        check (inRms - outNoCut > 7.0,
+               "slow release keeps the duck alive after the trigger ended");
         check (std::abs (inRms - outCut) < 0.5,
-               "Tail Cut 200 ms releases the duck while the sidechain is still loud");
+               "Tail Cut 100 ms caps the tail after the trigger end");
     }
 
     //==============================================================================

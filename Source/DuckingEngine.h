@@ -30,9 +30,9 @@ struct DuckingEngine
     float  outputDb    = 0.0f;
     bool   bypass      = false;
     bool   scAvailable = false;       // sidechain bus is connected
-    float  tailCutMs   = 0.0f;        // > 0: ducking is force-released after
-                                      // this many ms from its start, even if
-                                      // the sidechain stays loud (0 = off)
+    float  tailCutMs   = 0.0f;        // > 0: after the trigger ENDS, the duck is
+                                      // forced back to unity within this many ms
+                                      // (0 = off)
 
     //--------------------------------------------------------------------------
     // State
@@ -43,11 +43,12 @@ struct DuckingEngine
     float lastGainDb  = 0.0f;         // ducking gain (<= 0) of the last sample
 
     // Tail-cut state (only used when tailCutMs > 0)
-    int64_t sampleCounter  = 0;
-    int64_t tailStartSample = -1;     // sample when the current ducking event started
-    bool    forceActive    = false;   // mid forced-release glide
-    bool    tailLatched    = false;   // event cut; no re-duck until trigger drops
-    float   forcedGainDb   = 0.0f;
+    int64_t sampleCounter     = 0;
+    int64_t releaseStartSample = -1;  // when the raw trigger last fell silent
+    bool    forceActive       = false;// mid forced-release glide
+    bool    tailCutLatched    = false;// forced release done: stay at unity
+    float   forcedGainDb      = 0.0f;
+    float   trigRawLevel      = 0.0f; // fast-attack / slow-release raw trigger level
 
     void reset()
     {
@@ -56,10 +57,11 @@ struct DuckingEngine
         env[0] = env[1] = 0.0f;
         lastGainDb = 0.0f;
         sampleCounter = 0;
-        tailStartSample = -1;
+        releaseStartSample = -1;
         forceActive = false;
-        tailLatched = false;
+        tailCutLatched = false;
         forcedGainDb = 0.0f;
+        trigRawLevel = 0.0f;
     }
 
     //--------------------------------------------------------------------------
@@ -128,6 +130,8 @@ struct DuckingEngine
         const float forceCoef = 1.0f - std::exp (-1.0f / (float) (0.008 * sampleRate));
         const int64_t tailCutSamples =
             (int64_t) (tailCutMs * 0.001 * sampleRate);
+        // Raw-trigger silence detector: fast attack, 20 ms release.
+        const float rawDown = 1.0f - std::exp (-1.0f / (float) (0.020 * sampleRate));
 
         for (int i = 0; i < numSamples; ++i)
         {
@@ -149,6 +153,14 @@ struct DuckingEngine
             // ---- Sidechain filtering (HPF -> LPF, one-pole each) ----
             float tl = triggerL[i];
             float tr = triggerR[i];
+
+            // Raw trigger level (pre-filter): tells us when the trigger
+            // signal itself ends, independent of the detector envelope.
+            const float rawX = std::max (std::abs (tl), std::abs (tr));
+            if (rawX > trigRawLevel)
+                trigRawLevel = rawX;
+            else
+                trigRawLevel += (rawX - trigRawLevel) * rawDown;
 
             if (triggerFiltered)
             {
@@ -191,28 +203,38 @@ struct DuckingEngine
             // Mix: 0% = no ducking, 100% = full ducking.
             float gainDb = mix * targetDb;
 
-            // ---- Tail cut: cap the ducking event ----
-            // Budget starts when the trigger first exceeds the threshold. When
-            // it runs out, the gain glides to unity (~8 ms) even if the
-            // sidechain is still loud, and stays cut until the trigger drops
-            // below threshold again (no re-duck pumping on sustained signals).
+            // ---- Tail cut: cap the ducking TAIL ----
+            // The budget starts when the raw trigger signal falls silent
+            // (fast-attack / slow-release level below the floor). Once it ran
+            // out, the gain glides to unity (~8 ms, click-free) even if the
+            // natural release would drag on. A new hit cancels the force and
+            // re-arms the budget.
             if (tailCutMs > 0.0f)
             {
-                if (levelDb <= thresholdDb)
+                if (trigRawLevel < 0.01f)
                 {
-                    tailLatched = false;
-                    tailStartSample = -1;
-                }
-                else if (!forceActive && !tailLatched && tailStartSample < 0)
-                {
-                    tailStartSample = sampleCounter;
-                }
+                    if (releaseStartSample < 0)
+                        releaseStartSample = sampleCounter;
 
-                if (!forceActive && tailStartSample >= 0 && !tailLatched
-                    && sampleCounter - tailStartSample >= tailCutSamples)
+                    // !tailCutLatched is essential: gainDb here is the
+                    // NATURAL envelope gain; without the latch guard the
+                    // force would re-trigger from it every sample after a
+                    // completed cut (sawtooth re-ducking).
+                    if (!forceActive
+                        && !tailCutLatched
+                        && sampleCounter - releaseStartSample >= tailCutSamples
+                        && std::abs (gainDb) > 0.01f)
+                    {
+                        forceActive  = true;
+                        forcedGainDb = gainDb;   // glide from the current gain
+                    }
+                }
+                else
                 {
-                    forceActive  = true;
-                    forcedGainDb = gainDb;   // glide from the current gain
+                    releaseStartSample = -1;   // trigger active again
+                    forceActive = false;
+                    forcedGainDb = 0.0f;
+                    tailCutLatched = false;
                 }
 
                 if (forceActive)
@@ -222,13 +244,13 @@ struct DuckingEngine
                     {
                         forcedGainDb = 0.0f;
                         forceActive  = false;
-                        tailLatched  = true;
+                        tailCutLatched = true;  // stay at unity until the next hit
                     }
                     gainDb = forcedGainDb;
                 }
-                else if (tailLatched)
+                else if (tailCutLatched)
                 {
-                    gainDb = 0.0f;   // event is cut until the trigger ends
+                    gainDb = 0.0f;
                 }
             }
 

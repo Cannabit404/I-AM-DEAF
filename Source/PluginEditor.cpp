@@ -111,6 +111,72 @@ namespace
     constexpr int numWindowPresets = (int) (sizeof (windowPresets) / sizeof (windowPresets[0]));
 
     //========================================================================
+    // Matrix rain: glyph tables + font pick. Katakana when a CJK font can
+    // actually render it (probe-render a glyph and check the width), plain
+    // ASCII otherwise - never boxes.
+    std::vector<std::string> buildGlyphs (bool katakana)
+    {
+        std::vector<std::string> glyphs;
+
+        if (katakana)
+        {
+            for (int c = 0x30A1; c <= 0x30F6; ++c)   // ァ .. ヶ
+            {
+                std::string s;
+                s += (char) (0xE0 | (c >> 12));
+                s += (char) (0x80 | ((c >> 6) & 0x3F));
+                s += (char) (0x80 | (c & 0x3F));
+                glyphs.push_back (std::move (s));
+            }
+        }
+        else
+        {
+            for (int c = 33; c <= 126; ++c)
+                glyphs.emplace_back (1, (char) c);
+        }
+
+        return glyphs;
+    }
+
+    const std::vector<std::string>& katakanaGlyphs()
+    {
+        static const std::vector<std::string> t = buildGlyphs (true);
+        return t;
+    }
+
+    const std::vector<std::string>& asciiGlyphs()
+    {
+        static const std::vector<std::string> t = buildGlyphs (false);
+        return t;
+    }
+
+    constexpr int katakanaGlyphCount = 0x30F6 - 0x30A1 + 1;
+    constexpr int asciiGlyphCount    = 126 - 33 + 1;
+
+    juce::Font pickRainFont (bool& outKatakana)
+    {
+        const char* families[] = { "Meiryo", "Yu Gothic UI", "Yu Gothic",
+                                   "MS Gothic", "Noto Sans CJK JP",
+                                   "Noto Sans Mono CJK JP" };
+
+        const juce::String probe = juce::String::fromUTF8 ("\xE3\x82\xA2"); // ア
+
+        for (const char* f : families)
+        {
+            const juce::Font test (juce::FontOptions (juce::String (f), 12.0f, 0));
+
+            if (juce::GlyphArrangement::getStringWidth (test, probe) > 0.5f)
+            {
+                outKatakana = true;
+                return juce::Font (juce::FontOptions (juce::String (f), 11.0f, 0));
+            }
+        }
+
+        outKatakana = false;
+        return juce::Font (juce::FontOptions (11.0f));
+    }
+
+    //========================================================================
     // Scope rendering helpers
     //
     // PlaneAccess reads the six scope planes (dryL, dryR, outL, outR, scL,
@@ -183,11 +249,24 @@ namespace
     };
 
     void fillTraceColumns (const PlaneAccess& src, int chL, int chR, bool sum,
-                           double startAbs, double nSamples, int W, TraceColumns& out)
+                           double startAbs, double nSamples, int W, TraceColumns& out,
+                           const float* fastL = nullptr, const float* fastR = nullptr,
+                           int64_t fastBase = 0)
     {
         const double spc = nSamples / (double) W;   // samples per column
         const bool envelope = spc >= 2.0;
         out.prepare (W, envelope);
+
+        // Contiguous fast path: raw pointers when the window lies inside the
+        // source without wrap - skips the per-sample modulo + bounds checks.
+        const float* fL = fastL;
+        const float* fR = fastR;
+
+        auto readL = [&] (int64_t i) -> float
+        { return fL != nullptr ? fL[(size_t) (i - fastBase)] : src.at (chL, i); };
+
+        auto readR = [&] (int64_t i) -> float
+        { return fR != nullptr ? fR[(size_t) (i - fastBase)] : src.at (chR, i); };
 
         for (int c = 0; c < W; ++c)
         {
@@ -205,8 +284,8 @@ namespace
 
                 for (int64_t i = i0; i < i1; ++i)
                 {
-                    const float vL = src.at (chL, i);
-                    const float v  = sum ? 0.5f * (vL + src.at (chR, i)) : vL;
+                    const float vL = readL (i);
+                    const float v  = sum ? 0.5f * (vL + readR (i)) : vL;
 
                     mn = std::min (mn, v);
                     mx = std::max (mx, v);
@@ -214,7 +293,7 @@ namespace
                     if (sum)
                     {
                         peakL = std::max (peakL, std::abs (vL));
-                        peakR = std::max (peakR, std::abs (src.at (chR, i)));
+                        peakR = std::max (peakR, std::abs (readR (i)));
                     }
                 }
 
@@ -243,15 +322,15 @@ namespace
                 const int64_t i = (int64_t) std::floor (p);
                 const float f = (float) (p - (double) i);
 
-                const float vL0 = src.at (chL, i),     vL1 = src.at (chL, i + 1);
-                const float v0  = sum ? 0.5f * (vL0 + src.at (chR, i))     : vL0;
-                const float v1  = sum ? 0.5f * (vL1 + src.at (chR, i + 1)) : vL1;
+                const float vL0 = readL (i),       vL1 = readL (i + 1);
+                const float v0  = sum ? 0.5f * (vL0 + readR (i))     : vL0;
+                const float v1  = sum ? 0.5f * (vL1 + readR (i + 1)) : vL1;
 
                 out.vals[(size_t) c] = v0 + (v1 - v0) * f;
 
                 if (sum)
                 {
-                    const float vR0 = src.at (chR, i), vR1 = src.at (chR, i + 1);
+                    const float vR0 = readR (i), vR1 = readR (i + 1);
                     const float vLc = vL0 + (vL1 - vL0) * f;
                     const float vRc = vR0 + (vR1 - vR0) * f;
                     const float denom = std::abs (vLc) + std::abs (vRc);
@@ -528,6 +607,8 @@ IAMDeafAudioProcessorEditor::IAMDeafAudioProcessorEditor (IAMDeafAudioProcessor&
 
     tooltipWindow = std::make_unique<juce::TooltipWindow> (this);
 
+    rainFont = pickRainFont (rainKatakana);
+
     // The scope buffers are sized by the timer/pipeline on the first tick.
 
     // ---- Left column ----
@@ -784,10 +865,17 @@ void IAMDeafAudioProcessorEditor::updateViewControls()
     knobLpf.setEnabled (filterOn);
 
     const bool scActive = audioProcessor.isSidechainActive();
-    scStatusLabel.setText ("Sidechain: " + juce::String (scActive ? "connected" : "not connected"),
-                           juce::dontSendNotification);
-    scStatusLabel.setColour (juce::Label::textColourId,
-                             scActive ? accentGreen : juce::Colours::grey);
+
+    // Status text only on change (avoids per-tick allocations).
+    const int state = (multi ? 1 : 0) | (filterOn ? 2 : 0) | (scActive ? 4 : 0);
+    if (state != vcLastState)
+    {
+        vcLastState = state;
+        scStatusLabel.setText ("Sidechain: " + juce::String (scActive ? "connected" : "not connected"),
+                               juce::dontSendNotification);
+        scStatusLabel.setColour (juce::Label::textColourId,
+                                 scActive ? accentGreen : juce::Colours::grey);
+    }
 }
 
 void IAMDeafAudioProcessorEditor::resized()
@@ -846,6 +934,8 @@ void IAMDeafAudioProcessorEditor::resized()
     matrixBtn.setBounds        (636, H - 112,  70, 20);
 
     scStatusLabel.setBounds (280, H - 54, W - 310, 22);
+
+    buildHexSkin();
 }
 
 void IAMDeafAudioProcessorEditor::paint (juce::Graphics& g)
@@ -858,6 +948,17 @@ void IAMDeafAudioProcessorEditor::paint (juce::Graphics& g)
     g.setColour (panelBg);
     g.fillRoundedRectangle (10.0f, 10.0f, 240.0f, (float) H - 20.0f, 10.0f);
     g.fillRoundedRectangle (260.0f, 10.0f, (float) W - 270.0f, (float) H - 20.0f, 10.0f);
+
+    // Purple hexagon skin - always on, cached image (rebuilt on resize).
+    if (hexSkin != nullptr)
+        g.drawImageAt (*hexSkin, 0, 0);
+
+    // Matrix rain around the controls. The scope's opaque background paints
+    // over this later, so no letters ever land inside the oscilloscope;
+    // opaque buttons cover the rain where they sit, transparent knob
+    // backgrounds let it show through around them.
+    if (getParamValue (IAMDeafAudioProcessor::scopeMatrixID) >= 0.5f)
+        drawMatrixRain (g);
 
     // Title
     g.setColour (juce::Colours::white);
@@ -921,11 +1022,6 @@ void IAMDeafAudioProcessorEditor::drawScope (juce::Graphics& g, juce::Rectangle<
     g.setColour (juce::Colour (0xFF0A0A0C));
     g.fillRoundedRectangle (r, 8.0f);
 
-    // Matrix FX background (optional, off by default): purple hexagon skin +
-    // falling green glyphs, behind everything else.
-    if (getParamValue (IAMDeafAudioProcessor::scopeMatrixID) >= 0.5f)
-        drawMatrixBackground (g, area);
-
     // ---- Read view state ----
     const bool dBMode = getParamValue (IAMDeafAudioProcessor::scopeAmpID) >= 0.5f;
     const int  view   = (getParamValue (IAMDeafAudioProcessor::viewID)   >= 0.5f) ? 1 : 0;
@@ -969,8 +1065,17 @@ void IAMDeafAudioProcessorEditor::drawScope (juce::Graphics& g, juce::Rectangle<
     }
     else
     {
-        nSamples = displayWindow;
-        startAbs = dispTotal - nSamples;   // smoothed timebase: glides, never steps
+        if (stoppedFrozen && stoppedCacheValid)
+        {
+            // Stopped transport: cached timebase, nothing moves.
+            nSamples = stoppedN;
+            startAbs = stoppedStartAbs;
+        }
+        else
+        {
+            nSamples = displayWindow;
+            startAbs = dispTotal - nSamples;   // smoothed timebase: glides, never steps
+        }
 
         if (mirrorValid && !mirrorBuf.empty())
         {
@@ -1063,8 +1168,32 @@ void IAMDeafAudioProcessorEditor::drawScope (juce::Graphics& g, juce::Rectangle<
                                  ? startAbs + alignShift
                                  : startAbs;
 
+            // Contiguous fast path for the resampler (no modulo, no bounds
+            // checks per sample) when the window fits inside the source.
+            const float* fL = nullptr;
+            const float* fR = nullptr;
+            int64_t fBase = 0;
+
+            const int64_t first = (int64_t) std::floor (trStart);
+            const int64_t need  = (int64_t) std::ceil (trStart + nSamples) + 1;
+
+            if (first >= src.validFrom && need <= src.validTo)
+            {
+                const int64_t off = src.ring ? (((first % src.len) + src.len) % src.len)
+                                             : (first - src.base);
+
+                if (off + (need - first) <= src.len)
+                {
+                    fBase = first;
+                    if (src.planes[traces[t].chL] != nullptr)
+                        fL = src.planes[traces[t].chL] + off;
+                    if (src.planes[traces[t].chR] != nullptr)
+                        fR = src.planes[traces[t].chR] + off;
+                }
+            }
+
             fillTraceColumns (src, traces[t].chL, traces[t].chR, traces[t].sum,
-                              trStart, nSamples, W, cols[t]);
+                              trStart, nSamples, W, cols[t], fL, fR, fBase);
         }
 
     // ---- Auto scale (global, or per lane in stack mode) ----
@@ -1430,11 +1559,30 @@ void IAMDeafAudioProcessorEditor::drawScopeGrid (juce::Graphics& g, const juce::
         return r.getX() + (float) ((absPos - startAbs) / nSamples * (double) r.getWidth());
     };
 
-    // Transport state: while paused, use the frozen snapshot so the grid
-    // stays locked to the frozen waveform instead of the live playhead.
-    const juce::Optional<double> bpm = paused ? frozenBpm : hostBpm;
-    const bool   beatValid = paused ? frozenBeatValid : audioProcessor.isScopeBeatOffsetValid();
-    const double beatOff   = paused ? frozenBeatOffset : audioProcessor.getScopeBeatOffset();
+    // Transport state: paused uses the frozen snapshot; a stopped transport
+    // uses the cached timebase so the grid cannot wobble at all.
+    juce::Optional<double> bpm;
+    bool   beatValid = false;
+    double beatOff   = 0.0;
+
+    if (paused)
+    {
+        bpm       = frozenBpm;
+        beatValid = frozenBeatValid;
+        beatOff   = frozenBeatOffset;
+    }
+    else if (stoppedFrozen && stoppedCacheValid)
+    {
+        bpm       = stoppedBpm;
+        beatValid = stoppedBeatValid;
+        beatOff   = stoppedBeatOff;
+    }
+    else
+    {
+        bpm       = hostBpm;
+        beatValid = audioProcessor.isScopeBeatOffsetValid();
+        beatOff   = audioProcessor.getScopeBeatOffset();
+    }
 
     // Millisecond ruler: lines at a "nice" interval, counted back from the
     // right edge (the newest sample).
@@ -1513,8 +1661,18 @@ void IAMDeafAudioProcessorEditor::drawScopeGrid (juce::Graphics& g, const juce::
 //==============================================================================
 float IAMDeafAudioProcessorEditor::getParamValue (const juce::String& paramID) const
 {
-    if (auto* p = dynamic_cast<juce::AudioParameterFloat*> (apvts.getParameter (paramID)))
-        return p->get();
+    auto* p = apvts.getParameter (paramID);
+    if (p == nullptr)
+        return 0.0f;
+
+    // AudioParameterBool is NOT derived from AudioParameterFloat (both hang
+    // off RangedAudioParameter) - a Float-only cast silently read 0 for
+    // every bool param (Matrix FX, SC Sync, ...), killing those toggles.
+    if (auto* f = dynamic_cast<juce::AudioParameterFloat*> (p))
+        return f->get();
+
+    if (auto* b = dynamic_cast<juce::AudioParameterBool*> (p))
+        return b->get() ? 1.0f : 0.0f;
 
     return 0.0f;
 }
@@ -1540,10 +1698,13 @@ double IAMDeafAudioProcessorEditor::effectiveBpm() const
 {
     // While paused the tempo frozen at pause time wins, so beat-based window
     // sizes cannot jump when the live transport changes or stops. The latched
-    // BPM covers hosts whose playhead info degrades on stop (that flicker
-    // used to make the beat grid wobble while the waveform sat still).
+    // BPM covers hosts whose playhead info degrades on stop, and the stopped
+    // cache covers the frozen state after Stop (no grid wobble at all).
     if (paused && frozenBpm.hasValue())
         return *frozenBpm;
+
+    if (stoppedFrozen && stoppedCacheValid && stoppedBpm > 1.0)
+        return stoppedBpm;
 
     if (hostBpm.hasValue())
         return *hostBpm;
@@ -1761,21 +1922,62 @@ double IAMDeafAudioProcessorEditor::pausedWindowSamples() const
 }
 
 //==============================================================================
-// Matrix FX (optional animated background)
+// Matrix FX: hexagon skin (always on) + glyph rain around the controls
 //==============================================================================
+void IAMDeafAudioProcessorEditor::buildHexSkin()
+{
+    const int W = getWidth(), H = getHeight();
+    if (W == hexSkinW && H == hexSkinH && hexSkin != nullptr)
+        return;
+
+    hexSkinW = W;
+    hexSkinH = H;
+    hexSkin = std::make_unique<juce::Image> (juce::Image::ARGB, W, H, true);
+
+    juce::Graphics hg (*hexSkin);
+    hg.setColour (juce::Colour (0xFF9C27B0).withAlpha (0.10f));
+
+    const float s = 26.0f;                          // hexagon radius
+    const float vSpacing = std::sqrt (3.0f) * s;
+    const float d60 = juce::MathConstants<float>::pi / 3.0f;
+
+    juce::Path hexes;
+    int j = 0;
+    for (float cx = -s; cx < (float) W + s; cx += 1.5f * s, ++j)
+    {
+        const float yOff = (j & 1) ? (vSpacing * 0.5f) : 0.0f;
+
+        for (float cy = -vSpacing + yOff; cy < (float) H + vSpacing; cy += vSpacing)
+        {
+            for (int k = 0; k < 6; ++k)
+            {
+                const float a = d60 * (float) k;
+                const float px = cx + s * std::cos (a);
+                const float py = cy + s * std::sin (a);
+                if (k == 0) hexes.startNewSubPath (px, py);
+                else        hexes.lineTo (px, py);
+            }
+            hexes.closeSubPath ();
+        }
+    }
+
+    hg.strokePath (hexes, juce::PathStrokeType (1.0f));
+}
+
 void IAMDeafAudioProcessorEditor::updateMatrix (double dt)
 {
-    const int W = scopeArea().getWidth();
-    const int H = scopeArea().getHeight();
-    const int colSpacing = 16;
-    const int cellH = 14;
+    const int W = getWidth();
+    const int H = getHeight();
+    const int colSpacing = 12;
+    const int cellH = 13;
     const int wantCols = juce::jmax (1, W / colSpacing);
+    const int glyphCount = rainKatakana ? katakanaGlyphCount : asciiGlyphCount;
 
     if ((int) matrixCols.size() != wantCols)
     {
         matrixCols.assign ((size_t) wantCols, MatrixColumn {});
         for (auto& c : matrixCols)
-            c.spawnIn = matrixRng.nextFloat () * 2.0f;
+            c.spawnIn = matrixRng.nextFloat () * 1.5f;
     }
 
     for (auto& c : matrixCols)
@@ -1786,12 +1988,12 @@ void IAMDeafAudioProcessorEditor::updateMatrix (double dt)
             if (c.spawnIn <= 0.0f)
             {
                 c.active   = true;
-                c.headY    = -matrixRng.nextFloat () * (float) H * 0.5f;
-                c.speed    = 70.0f + matrixRng.nextFloat () * 160.0f;
-                c.trailLen = 6 + matrixRng.nextInt (9);   // 6..14
+                c.headY    = -matrixRng.nextFloat () * (float) H * 0.4f;
+                c.speed    = 90.0f + matrixRng.nextFloat () * 190.0f;
+                c.trailLen = 8 + matrixRng.nextInt (11);   // 8..18
                 c.chars.assign ((size_t) c.trailLen,
-                                (char) (33 + matrixRng.nextInt (94)));
-                c.mutateIn = 0.1f + matrixRng.nextFloat () * 0.3f;
+                                (uint8_t) matrixRng.nextInt (glyphCount));
+                c.mutateIn = 0.08f + matrixRng.nextFloat () * 0.25f;
             }
             continue;
         }
@@ -1803,79 +2005,51 @@ void IAMDeafAudioProcessorEditor::updateMatrix (double dt)
         if (c.mutateIn <= 0.0f)
         {
             c.chars[(size_t) matrixRng.nextInt (c.trailLen)] =
-                (char) (33 + matrixRng.nextInt (94));
-            c.mutateIn = 0.1f + matrixRng.nextFloat () * 0.3f;
+                (uint8_t) matrixRng.nextInt (glyphCount);
+            c.mutateIn = 0.08f + matrixRng.nextFloat () * 0.25f;
         }
 
         if (c.headY - (float) c.trailLen * (float) cellH > (float) H)
         {
             c.active  = false;
-            c.spawnIn = 0.3f + matrixRng.nextFloat () * 2.5f;
+            c.spawnIn = 0.1f + matrixRng.nextFloat () * 1.4f;
         }
     }
 }
 
-void IAMDeafAudioProcessorEditor::drawMatrixBackground (juce::Graphics& g,
-                                                        const juce::Rectangle<int> area) const
+void IAMDeafAudioProcessorEditor::drawMatrixRain (juce::Graphics& g)
 {
-    auto r = area.toFloat();
+    const float H = (float) getHeight ();
+    const int colSpacing = 12, cellH = 13;
+    const int maxGlyphs = 320;   // hard CPU cap per frame
 
-    // ---- Purple hexagon pattern (the skin) ----
+    const std::vector<std::string>& glyphs =
+        rainKatakana ? katakanaGlyphs() : asciiGlyphs();
+
+    g.setFont (rainFont);
+
+    int drawn = 0;
+    for (int c = 0; c < (int) matrixCols.size () && drawn < maxGlyphs; ++c)
     {
-        const float s = 26.0f;                          // hexagon radius
-        const float vSpacing = std::sqrt (3.0f) * s;
-        const float d60 = juce::MathConstants<float>::pi / 3.0f;
+        const auto& col = matrixCols[(size_t) c];
+        if (!col.active)
+            continue;
 
-        juce::Path hexes;
-        int j = 0;
-        for (float cx = r.getX() - s; cx < r.getRight() + s; cx += 1.5f * s, ++j)
+        const float x = (float) c * colSpacing;
+
+        for (int k = 0; k < col.trailLen && drawn < maxGlyphs; ++k)
         {
-            const float yOff = (j & 1) ? (vSpacing * 0.5f) : 0.0f;
-
-            for (float cy = r.getY() - vSpacing + yOff;
-                 cy < r.getBottom() + vSpacing; cy += vSpacing)
-            {
-                for (int k = 0; k < 6; ++k)
-                {
-                    const float a = d60 * (float) k;
-                    const float px = cx + s * std::cos (a);
-                    const float py = cy + s * std::sin (a);
-                    if (k == 0) hexes.startNewSubPath (px, py);
-                    else        hexes.lineTo (px, py);
-                }
-                hexes.closeSubPath ();
-            }
-        }
-
-        g.setColour (juce::Colour (0xFF9C27B0).withAlpha (0.07f));
-        g.strokePath (hexes, juce::PathStrokeType (1.0f));
-    }
-
-    // ---- Green falling glyphs ----
-    {
-        const int colSpacing = 16, cellH = 14;
-        const juce::Font font (juce::FontOptions ("Courier New", 12.0f, 0));
-        g.setFont (font);
-
-        for (int c = 0; c < (int) matrixCols.size(); ++c)
-        {
-            const auto& col = matrixCols[(size_t) c];
-            if (!col.active)
+            const float y = col.headY - (float) k * (float) cellH;
+            if (y < -cellH || y > H + cellH)
                 continue;
 
-            const float x = r.getX() + 3.0f + (float) c * colSpacing;
+            const float fade = 1.0f - (float) k / (float) juce::jmax (1, col.trailLen);
+            const float alpha = 0.8f * fade * fade + 0.02f;
 
-            for (int k = 0; k < col.trailLen; ++k)
-            {
-                const float y = col.headY - (float) k * (float) cellH;
-                if (y < r.getY() - cellH || y > r.getBottom() + cellH)
-                    continue;
-
-                const float fade = 1.0f - (float) k / (float) juce::jmax (1, col.trailLen);
-                g.setColour (juce::Colour (0xFF00E676).withAlpha (0.45f * fade * fade + 0.03f));
-                g.drawText (juce::String (std::string (1, col.chars[(size_t) k]).c_str ()),
-                            (int) x, (int) y, colSpacing, cellH, juce::Justification::centred);
-            }
+            g.setColour (juce::Colour (0xFFE040FB).withAlpha (alpha));
+            g.drawText (juce::String::fromUTF8 (glyphs[(size_t) col.chars[(size_t) k]].c_str ()),
+                        (int) x, (int) y, colSpacing, cellH, juce::Justification::centred);
+            ++drawn;
         }
     }
 }
@@ -2001,7 +2175,7 @@ void IAMDeafAudioProcessorEditor::timerCallback()
 
     dtSmoothed = (dtSmoothed <= 0.0) ? dtRaw : dtSmoothed * 0.8 + dtRaw * 0.2;
 
-    // Matrix FX animation advances on the smoothed frame dt.
+    // Matrix rain animation advances on the smoothed frame dt.
     if (getParamValue (IAMDeafAudioProcessor::scopeMatrixID) >= 0.5f)
         updateMatrix (dtSmoothed);
 
@@ -2027,6 +2201,29 @@ void IAMDeafAudioProcessorEditor::timerCallback()
             latencyValid = false;
         }
         prevHeadSeen = head;
+
+        // Stopped-transport freeze: after 3 static ticks, cache the render
+        // timebase so nothing (grid included) can move while stopped, no
+        // matter what the host's playhead info does.
+        if (headStatic)
+            ++stoppedTicks;
+        else
+        {
+            stoppedTicks = 0;
+            stoppedCacheValid = false;
+        }
+
+        const bool wantFrozen = headStatic && stoppedTicks >= 3;
+        if (wantFrozen && !stoppedCacheValid)
+        {
+            stoppedStartAbs  = dispTotal - (double) displayWindow;
+            stoppedN         = displayWindow;
+            stoppedBpm       = effectiveBpm ();
+            stoppedBeatOff   = audioProcessor.getScopeBeatOffset ();
+            stoppedBeatValid = audioProcessor.isScopeBeatOffsetValid ();
+            stoppedCacheValid = true;
+        }
+        stoppedFrozen = wantFrozen;
 
         const int64_t trigSeq = audioProcessor.getScopeTriggerSeq ();
         if (trigSeq != lastSyncTriggerSeq)
@@ -2098,6 +2295,17 @@ void IAMDeafAudioProcessorEditor::timerCallback()
         displayWindow = currentWindowSamples();
         runPreview();
         clampPausedView();
+        stoppedFrozen = false;
+        stoppedTicks = 0;
+    }
+
+    // Adaptive timer rate: 60 Hz only while something actually moves.
+    const bool matrixOnNow = getParamValue (IAMDeafAudioProcessor::scopeMatrixID) >= 0.5f;
+    const int wantRate = (hostPlaying || matrixOnNow) ? 60 : (paused ? 30 : 15);
+    if (wantRate != lastTimerRate)
+    {
+        lastTimerRate = wantRate;
+        startTimerHz (wantRate);
     }
 
     // Keep the window combo in sync with the parameter (host-side changes).
