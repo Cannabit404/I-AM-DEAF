@@ -226,7 +226,7 @@ private:
 
     // ---- Controls ----
     Knob knobThreshold, knobRatio, knobAttack;
-    Knob knobRelease, knobTail, knobMix, knobOutput;
+    Knob knobRelease, knobTail, knobFront, knobMix, knobOutput;
     Knob knobHpf, knobLpf;
     SegToggle viewToggle, sourceToggle, detectionToggle, triggerToggle;
     SegToggle gridToggle, ampScaleToggle;

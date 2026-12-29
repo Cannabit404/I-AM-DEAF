@@ -424,9 +424,10 @@ void Knob::paint (juce::Graphics& g)
     g.drawLine (cx + px * radius * 0.30f, cy + py * radius * 0.30f,
                 cx + px * radius * 0.82f, cy + py * radius * 0.82f, 2.5f);
 
-    // Title
+    // Title (font scales down on narrow knobs so labels like "Front Cut" fit)
+    const float titleFs = juce::jlimit (8.5f, 11.5f, (float) w / 6.0f);
     g.setColour (juce::Colours::white.withAlpha (0.85f));
-    g.setFont (juce::Font (juce::FontOptions (11.5f)));
+    g.setFont (juce::Font (juce::FontOptions (titleFs)));
     g.drawFittedText (title, 0, (int) h - 26, (int) w, 13,
                       juce::Justification::centred, 1);
 
@@ -434,7 +435,7 @@ void Knob::paint (juce::Graphics& g)
     if (hovering && param != nullptr && valueText)
     {
         g.setColour (accentBlueLt);
-        g.setFont (juce::Font (juce::FontOptions (11.5f, juce::Font::bold)));
+        g.setFont (juce::Font (juce::FontOptions (titleFs, juce::Font::bold)));
         g.drawFittedText (valueText (param->get()), 0, (int) h - 13, (int) w, 12,
                           juce::Justification::centred, 1);
     }
@@ -577,6 +578,9 @@ IAMDeafAudioProcessorEditor::IAMDeafAudioProcessorEditor (IAMDeafAudioProcessor&
       knobTail (apvts, IAMDeafAudioProcessor::tailCutID, "Tail Cut", 0.0f,
                 [](float v) { return v < 0.5f ? juce::String ("off")
                                               : juce::String (v, 0) + " ms"; }),
+      knobFront (apvts, IAMDeafAudioProcessor::frontCutID, "Front Cut", 0.0f,
+                 [](float v) { return v < 0.5f ? juce::String ("off")
+                                               : juce::String (v, 0) + " ms"; }),
       knobMix (apvts, IAMDeafAudioProcessor::mixID, "Mix", 100.0f,
                [](float v) { return juce::String (v, 0) + " %"; }),
       knobOutput (apvts, IAMDeafAudioProcessor::outputID, "Output", 0.0f,
@@ -618,6 +622,7 @@ IAMDeafAudioProcessorEditor::IAMDeafAudioProcessorEditor (IAMDeafAudioProcessor&
     addAndMakeVisible (knobAttack);
     addAndMakeVisible (knobRelease);
     addAndMakeVisible (knobTail);
+    addAndMakeVisible (knobFront);
     addAndMakeVisible (triggerToggle);
     addAndMakeVisible (filterOnBtn);
     addAndMakeVisible (knobHpf);
@@ -628,7 +633,8 @@ IAMDeafAudioProcessorEditor::IAMDeafAudioProcessorEditor (IAMDeafAudioProcessor&
     filterOnBtn.setButtonText ("Sidechain Filter");
     filterOnBtn.setClickingTogglesState (true);
 
-    knobTail.setTooltip ("Tail Cut: maximum ducking length per hit (0 = off). Long sidechain samples cannot hold the duck beyond this.");
+    knobTail.setTooltip ("Tail Cut: caps the release tail from the moment the sidechain sample/trigger ENDS (budget runs from the end, 0 = off).");
+    knobFront.setTooltip ("Front Cut: max hold per engagement - ducking never stays engaged longer than this (0 = off). Re-arms when the level drops below threshold.");
 
     // ---- Right side ----
     addAndMakeVisible (viewToggle);
@@ -888,9 +894,11 @@ void IAMDeafAudioProcessorEditor::resized()
 
     detectionToggle.setBounds (20, 140, 220, 26);
 
-    knobAttack.setBounds  (20,  176, 70, 88);
-    knobRelease.setBounds (95,  176, 70, 88);
-    knobTail.setBounds    (170, 176, 70, 88);
+    // 4-across row: Attack / Release / Tail Cut / Front Cut
+    knobAttack.setBounds  (20,  176, 52, 88);
+    knobRelease.setBounds (76,  176, 52, 88);
+    knobTail.setBounds    (132, 176, 52, 88);
+    knobFront.setBounds   (188, 176, 52, 88);
 
     triggerToggle.setBounds (20, 272, 220, 26);
 
@@ -2260,7 +2268,13 @@ void IAMDeafAudioProcessorEditor::timerCallback()
 
         // Stopped transport with a static write head: hold the picture
         // exactly instead of integrating tiny follower deltas.
-        const bool headStatic = (head == prevHeadSeen) && !hostPlaying;
+        // The write head is ground truth: it only advances while
+        // processBlock runs, so a static head means no audio moved -
+        // regardless of what the host's playing/playhead info reports.
+        // (Gating on !hostPlaying made the freeze flicker on Stop in Ableton:
+        // the playing flag toggles for a tick or two, and every flicker tick
+        // drew the LIVE timebase = one visible grid jump.)
+        const bool headStatic = (head == prevHeadSeen);
 
         if (head < prevHeadSeen)   // prepareToPlay reset the counters
         {
@@ -2351,8 +2365,14 @@ void IAMDeafAudioProcessorEditor::timerCallback()
         }
         else if (scTriggerAbs >= 0)
         {
-            const double desiredS = (double) (head - scTriggerAbs)
-                                  - 0.75 * (double) displayWindow;
+            // S = head - trigger (NO window-offset term): with the anchor
+            // held, a -0.75*window term would park the right edge permanently
+            // 0.75 windows AHEAD of the write head - i.e. the scope showed
+            // mostly not-yet-recorded silence. Without it the view sits at
+            // the head and each new transient lands at the right edge when
+            // detected, scrolling left at beat speed: everything visible,
+            // nothing empty, no jumps.
+            const double desiredS = (double) (head - scTriggerAbs);
 
             if (!syncAnchorValid)
             {

@@ -30,8 +30,11 @@ struct DuckingEngine
     float  outputDb    = 0.0f;
     bool   bypass      = false;
     bool   scAvailable = false;       // sidechain bus is connected
-    float  tailCutMs   = 0.0f;        // > 0: after the trigger ENDS, the duck is
-                                      // forced back to unity within this many ms
+    float  tailCutMs   = 0.0f;        // > 0: once the trigger FALLS SILENT, the
+                                      // release tail is capped from that moment
+                                      // (budget runs from the sample END)
+    float  frontCutMs  = 0.0f;        // > 0: max hold per engagement - the duck
+                                      // never stays engaged longer than this
                                       // (0 = off)
 
     //--------------------------------------------------------------------------
@@ -135,6 +138,8 @@ struct DuckingEngine
         const float forceCoef = 1.0f - std::exp (-1.0f / (float) (0.008 * sampleRate));
         const int64_t tailCutSamples =
             (int64_t) (tailCutMs * 0.001 * sampleRate);
+        const int64_t frontCutSamples =
+            (int64_t) (frontCutMs * 0.001 * sampleRate);
         // Raw-trigger silence detector: fast attack, 20 ms release.
         const float rawDown = 1.0f - std::exp (-1.0f / (float) (0.020 * sampleRate));
 
@@ -208,16 +213,16 @@ struct DuckingEngine
             // Mix: 0% = no ducking, 100% = full ducking.
             float gainDb = mix * targetDb;
 
-            // ---- Tail cut: two caps, one glide ----
-            // (a) Max hold per engagement: while the level stays above the
-            //     threshold the duck may never last longer than Tail Cut ms;
-            //     it force-releases and re-arms when the level drops below.
-            //     (A one-shot longer than the knob gets cut mid-sample.)
-            // (b) Silent tail: once the raw trigger falls silent, the release
-            //     tail is capped from that moment.
+            // ---- Front Cut + Tail Cut: two caps, one glide ----
+            // Front Cut (max hold): while the level stays above the threshold
+            //   the duck may never stay engaged longer than frontCutMs; it
+            //   force-releases and re-arms when the level drops below.
+            // Tail Cut (silent tail): once the raw trigger falls silent, the
+            //   release tail is capped from that moment - the budget runs
+            //   from the END of the sample/trigger.
             // Either cap forces the gain to unity with the ~8 ms glide; the
             // latch holds unity until the engagement ends (level drops).
-            if (tailCutMs > 0.0f)
+            if (tailCutMs > 0.0f || frontCutMs > 0.0f)
             {
                 if (levelDb > thresholdDb)
                 {
@@ -250,9 +255,11 @@ struct DuckingEngine
                 }
                 rawWasActive = rawActive;
 
-                const bool holdExpired = engagementStartSample >= 0
-                    && sampleCounter - engagementStartSample >= tailCutSamples;
-                const bool tailExpired = releaseStartSample >= 0
+                const bool holdExpired = frontCutMs > 0.0f
+                    && engagementStartSample >= 0
+                    && sampleCounter - engagementStartSample >= frontCutSamples;
+                const bool tailExpired = tailCutMs > 0.0f
+                    && releaseStartSample >= 0
                     && sampleCounter - releaseStartSample >= tailCutSamples;
 
                 // !tailCutLatched is essential: gainDb here is the NATURAL

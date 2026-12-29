@@ -11,7 +11,7 @@
       Test D  Output trim with no trigger source
       Test E  SC HPF/LPF filtering shapes the sidechain detector
       Test F  offline DuckingEngine reproduces the real-time DSP exactly
-      Test G  Tail Cut: max hold per engagement + silent-tail cap
+      Test G  Front Cut (max hold) + Tail Cut (silent tail from trigger end)
 
     Run:  TestHost.exe [path\to\I Am Deaf.vst3]
 */
@@ -96,6 +96,7 @@ namespace
     const juce::NormalisableRange<float> mixRange       (0.0f, 100.0f, 0.1f);
     const juce::NormalisableRange<float> outputRange    (-24.0f, 24.0f, 0.1f);
     const juce::NormalisableRange<float> tailCutRange   (0.0f, 2000.0f, 1.0f);
+    const juce::NormalisableRange<float> frontCutRange  (0.0f, 2000.0f, 1.0f);
 
     // The processor overrides getBypassParameter(), so the VST3 wrapper does
     // NOT add its own 'byps' bool - the plugin's "Bypass" (hashed id) is the
@@ -150,6 +151,7 @@ namespace
         else if (name == "Mix")        normalised = mixRange.convertTo0to1 (actualValue);
         else if (name == "Output")     normalised = outputRange.convertTo0to1 (actualValue);
         else if (name == "Tail Cut")   normalised = tailCutRange.convertTo0to1 (actualValue);
+        else if (name == "Front Cut")  normalised = frontCutRange.convertTo0to1 (actualValue);
         else if (name == "Filter On" || name == "Bypass")
             normalised = actualValue > 0.5f ? 1.0f : 0.0f;
         else
@@ -653,25 +655,27 @@ namespace
     }
 
     //==============================================================================
-    // Test G: tail cut (two caps, one glide).
+    // Test G: Front Cut + Tail Cut (two caps, one glide).
     //
-    // Case 1 - max hold per engagement: a SUSTAINED loud sidechain holds the
-    //   duck indefinitely without Tail Cut; with Tail Cut the duck may never
-    //   stay engaged longer than the budget, so the gain is back at unity
-    //   while the sidechain is still loud.
-    // Case 2 - silent tail: a burst followed by silence. Without Tail Cut the
-    //   slow release drags the duck on; with Tail Cut the tail is capped from
-    //   the moment the trigger falls silent.
+    // Case 1 - sustained sidechain: Front Cut (max hold per engagement)
+    //   force-releases the duck within its budget even while the trigger
+    //   stays loud; Tail Cut alone is inert here (a drone has no end) and
+    //   the duck holds.
+    // Case 2 - burst then silence: Tail Cut caps the release tail from the
+    //   moment the trigger falls silent (budget runs from the END); Front Cut
+    //   caps one-shots longer than the knob; without either the slow release
+    //   drags the duck on.
 
     void testTailCut (juce::AudioPluginInstance& inst)
     {
-        section ("Test G: tail cut caps hold and tail");
+        section ("Test G: front cut (max hold) + tail cut (silent tail)");
 
         constexpr int numBlocks = 6;
 
         // burstBlocks = loud sidechain blocks (numBlocks = fully sustained).
         // Returns the last block's RMS (comfortably past burst end + budget).
-        auto runCase = [&] (float tailCutMs, int burstBlocks) -> double
+        auto runCase = [&] (float tailCutMs, float frontCutMs,
+                            int burstBlocks) -> double
         {
             inst.releaseResources();
             inst.prepareToPlay (testSampleRate, blockSize);
@@ -687,6 +691,7 @@ namespace
             setParam (inst, "Output",    0.0f);
             setParam (inst, "Bypass",    0.0f);
             setParam (inst, "Tail Cut",  tailCutMs);
+            setParam (inst, "Front Cut", frontCutMs);
 
             juce::MidiBuffer midi;
             juce::AudioBuffer<float> buf (4, blockSize);
@@ -710,29 +715,39 @@ namespace
 
         const double inRms = -33.01;
 
-        // ---- Case 1: sustained sidechain, max hold ----
-        const double holdNoCut = runCase (0.0f,   numBlocks);
-        const double holdCut   = runCase (100.0f, numBlocks);
+        // ---- Case 1: sustained sidechain ----
+        // Front Cut (max hold) must force-release even while the trigger
+        // stays loud; Tail Cut alone is inert on a gapless drone.
+        const double susFront = runCase (0.0f,   100.0f, numBlocks);
+        const double susTail  = runCase (100.0f, 0.0f,   numBlocks);
+        const double susNone  = runCase (0.0f,   0.0f,   numBlocks);
 
-        std::printf ("  sustained, Tail Cut off    : %6.2f dBFS\n", holdNoCut);
-        std::printf ("  sustained, Tail Cut 100 ms : %6.2f dBFS\n", holdCut);
+        std::printf ("  sustained, Front Cut 100 ms : %6.2f dBFS\n", susFront);
+        std::printf ("  sustained, Tail Cut 100 ms  : %6.2f dBFS\n", susTail);
+        std::printf ("  sustained, no cut           : %6.2f dBFS\n", susNone);
 
-        check (inRms - holdNoCut > 10.0,
-               "sustained sidechain holds the duck without Tail Cut");
-        check (std::abs (inRms - holdCut) < 0.5,
-               "max hold: sustained duck force-releases within the budget");
+        check (std::abs (inRms - susFront) < 0.5,
+               "Front Cut force-releases a sustained duck within the budget");
+        check (inRms - susTail > 10.0,
+               "Tail Cut alone is inert on a gapless drone (duck holds)");
+        check (inRms - susNone > 10.0,
+               "sustained sidechain holds the duck without any cut");
 
-        // ---- Case 2: burst then silence, silent tail ----
-        const double tailNoCut = runCase (0.0f,   2);
-        const double tailCut   = runCase (100.0f, 2);
+        // ---- Case 2: burst then silence ----
+        const double bsFront = runCase (0.0f,   100.0f, 2);
+        const double bsTail  = runCase (100.0f, 0.0f,   2);
+        const double bsNone  = runCase (0.0f,   0.0f,   2);
 
-        std::printf ("  burst+silence, Tail Cut off    : %6.2f dBFS\n", tailNoCut);
-        std::printf ("  burst+silence, Tail Cut 100 ms : %6.2f dBFS\n", tailCut);
+        std::printf ("  burst+silence, Front Cut 100 : %6.2f dBFS\n", bsFront);
+        std::printf ("  burst+silence, Tail Cut 100  : %6.2f dBFS\n", bsTail);
+        std::printf ("  burst+silence, no cut        : %6.2f dBFS\n", bsNone);
 
-        check (inRms - tailNoCut > 7.0,
-               "slow release keeps the duck alive after the trigger ended");
-        check (std::abs (inRms - tailCut) < 0.5,
+        check (std::abs (inRms - bsFront) < 0.5,
+               "Front Cut also caps one-shots longer than the knob");
+        check (std::abs (inRms - bsTail) < 0.5,
                "silent tail capped within the budget after trigger end");
+        check (inRms - bsNone > 7.0,
+               "slow release keeps the duck alive after the trigger ended");
     }
 
     //==============================================================================
@@ -751,7 +766,8 @@ namespace
 
         const juce::StringArray expected
             { "Threshold", "Ratio", "Attack", "Release", "Detection", "Trigger",
-              "Filter On", "SC HPF", "SC LPF", "Mix", "Output", "Tail Cut", "Bypass",
+              "Filter On", "SC HPF", "SC LPF", "Mix", "Output", "Tail Cut",
+              "Front Cut", "Bypass",
               "Scope Grid", "Scope Amp Scale", "Scope Window", "Scope Zoom",
               "Scope Stack", "Scope Sync", "Matrix FX" };
 

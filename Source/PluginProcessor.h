@@ -54,7 +54,8 @@ public:
     static constexpr auto lpfID       = "lpf";
     static constexpr auto mixID       = "mix";
     static constexpr auto outputID    = "output";
-    static constexpr auto tailCutID   = "tailCut";     // max ducking event length (0 = off)
+    static constexpr auto tailCutID   = "tailCut";     // silent-tail cap from trigger END (0 = off)
+    static constexpr auto frontCutID  = "frontCut";    // max hold per engagement (0 = off)
     static constexpr auto bypassID    = "bypass";
     // Scope view state (persisted with the plugin state)
     static constexpr auto viewID      = "scopeView";   // 0 = Single, 1 = Multi
