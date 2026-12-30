@@ -20,6 +20,7 @@ public:
           juce::String title,
           float defaultValue,
           std::function<juce::String (float)> valueText);
+    ~Knob() override;
 
     void paint (juce::Graphics&) override;
     void mouseDown (const juce::MouseEvent&) override;
@@ -37,6 +38,7 @@ private:
     float defaultValue = 0.0f;
     int dragStartY = 0;
     float dragStartNorm = 0.0f;
+    bool gestureOpen = false;   // a drag has begun a host change gesture
     bool hovering = false;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (Knob)
@@ -146,6 +148,7 @@ private:
     int64_t mirrorValidFrom = 0;
     int64_t mirrorAbsEnd = 0;
     int mirrorRingLen = 0;
+    uint32_t mirrorRingEpoch = 0;
     bool mirrorValid = false;
 
     // Frozen data while paused (six contiguous planes) + the paused view.
@@ -167,7 +170,7 @@ private:
     // passed through DuckingEngine with the CURRENT settings.
     std::vector<float> previewOutL, previewOutR, previewTrigL, previewTrigR, previewGainDb;
     bool previewValid = false;
-    std::array<float, 14> previewParamCache{};
+    std::array<float, 15> previewParamCache{};
     double previewSrCache = 0.0;
     bool previewCacheValid = false;
 
@@ -189,7 +192,7 @@ private:
     };
     std::vector<MatrixColumn> matrixCols;
     juce::Random matrixRng;
-    juce::Font rainFont;
+    juce::Font rainFont { juce::FontOptions (11.0f) };
     bool rainKatakana = true;
 
     // Cached purple hexagon skin (rebuilt on resize only).
@@ -228,7 +231,8 @@ private:
     juce::TextButton trMainSumBtn, trSideSumBtn;
     juce::TextButton trMainLBtn, trMainRBtn, trSideLBtn, trSideRBtn;
     juce::TextButton presetsBtn, pauseBtn, stackBtn, syncBtn, matrixBtn;
-    juce::ComboBox windowCombo;
+    juce::ComboBox windowCombo;      // item ID = window preset index + 1
+    int windowComboIndex = -1;       // preset index last synced between combo and parameter
     juce::ComboBox tracePresetCombo;
     juce::Label scStatusLabel;
 

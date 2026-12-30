@@ -12,6 +12,10 @@ namespace
     // Quadratic over the FULL knob range: fine steps at the bottom (v=32 -> 2:1,
     // v=100 -> 11:1), "1 : inf" only in the last sliver (v >= 999).
     inline float ratioFromParamValue (float v) { return 1.0f + v * v / 1000.0f; }
+
+    // The scope ring samples are atomics written on the audio thread: they
+    // must be plain lock-free words there.
+    static_assert (std::atomic<float>::is_always_lock_free, "the scope ring needs lock-free float atomics");
 }
 
 IAMDeafAudioProcessor::IAMDeafAudioProcessor()
@@ -120,8 +124,10 @@ const juce::String IAMDeafAudioProcessor::getProgramName (int) { return {}; }
 void IAMDeafAudioProcessor::changeProgramName (int, const juce::String&) {}
 
 //==============================================================================
-void IAMDeafAudioProcessor::prepareToPlay (double newSampleRate, int)
+void IAMDeafAudioProcessor::prepareToPlay (double newSampleRate, int samplesPerBlock)
 {
+    const bool rateChanged = ! juce::exactlyEqual (newSampleRate, sampleRate);
+
     sampleRate = newSampleRate;
     duckEngine.reset();
     duckEngine.sampleRate = newSampleRate;
@@ -142,16 +148,42 @@ void IAMDeafAudioProcessor::prepareToPlay (double newSampleRate, int)
     lastTriggerAbs = -1;
     scopeTriggerPos.store (-1);
 
-    // (Re)allocate the scope rings for the new sample rate. Audio is stopped
-    // here, but the editor may still read - take the lock.
+    // Size the scope ring for the sample rate and block size. The write head
+    // keeps counting in either case, so positions the editor still holds can
+    // never alias new audio.
     {
-        const juce::SpinLock::ScopedLockType lock (scopeLock);
-        scopeRingLength = juce::jmax (8192, (int) (scopeSeconds * newSampleRate));
-        scopeData.assign ((size_t) scopeRingLength * 6, 0.0f);
-        scopeWritePos = 0;
+        const int ringLength = juce::jmax (8192, (int) (scopeSeconds * newSampleRate));
+
+        // Guard region on top of the advertised length: room for the block in
+        // flight plus what lands between a reader sampling the write head and
+        // finishing its copy.
+        const int guard = juce::jmax (4096, 2 * juce::jlimit (0, 65536, samplesPerBlock),
+                                      (int) (0.1 * newSampleRate));
+        const int capacity = ringLength + guard;
+
+        // Same rate and same capacity: the ring stays as it is. The slot of a
+        // position depends on the capacity alone, so what was captured before
+        // remains readable, and a reader in the middle of a copy is not
+        // affected. (scopeCapacity is only ever written here, so it can be
+        // compared without the lock.)
+        //
+        // Otherwise a new, silent ring takes its place, and what was captured
+        // before reads as silence. Audio is stopped here, but the editor may
+        // still read - swap the buffer under the lock. The new epoch tells
+        // the editor to drop the copy it made of the old ring.
+        if (rateChanged || capacity != scopeCapacity)
+        {
+            // Value-initialised, i.e. silence.
+            auto newData = std::make_unique<std::atomic<float>[]> ((size_t) capacity * 6);
+
+            const juce::ScopedLock lock (scopeResizeLock);
+            scopeData = std::move (newData);
+            scopeCapacity = capacity;
+            scopeRingLength.store (ringLength);
+            scopeRingEpoch.fetch_add (1);
+        }
     }
 
-    scopeTotalWritten.store (0);
     scopeBeatOffset.store (0.0);
     scopeBeatOffsetValid.store (false);
 }
@@ -197,42 +229,104 @@ juce::String IAMDeafAudioProcessor::ratioText (float v)
     return "1 : " + juce::String (r, 1);
 }
 
-int IAMDeafAudioProcessor::readScopeSpan (float* out, int64_t fromAbs, int count) const
+int IAMDeafAudioProcessor::readScopeSpan (float* out, int64_t fromAbs, int count,
+                                          int64_t* actualFromOut) const
 {
-    const juce::SpinLock::ScopedLockType lock (scopeLock);
+    if (actualFromOut != nullptr)
+        *actualFromOut = fromAbs;
 
-    const int L = scopeRingLength;
+    // Keeps prepareToPlay from replacing the ring during the copy. The audio
+    // thread does not take this lock and keeps writing.
+    const juce::ScopedLock lock (scopeResizeLock);
+
+    const int cap = scopeCapacity;
     const int64_t head = scopeTotalWritten.load();
-    const int64_t oldest = head - L;
 
-    // Clamp to the range the ring still holds.
-    const int64_t from = std::max (fromAbs, std::max<int64_t> (oldest, 0));
+    if (out == nullptr || count <= 0 || cap <= 0 || fromAbs >= head)
+        return 0;
+
+    // Oldest position whose slot the audio thread has not begun to reuse.
+    const auto oldestIntact = [this, cap]
+    {
+        return std::max<int64_t> (0, scopeWriteEnd.load() - (int64_t) cap);
+    };
+
+    // Clamp to the range the ring still holds; only published samples (below
+    // the head read above) are copied.
+    const int64_t from = std::max (fromAbs, oldestIntact());
     const int64_t to = std::min (fromAbs + (int64_t) count, head);
     if (to <= from)
         return 0;
 
     const int n = (int) (to - from);
-    const int startPos = (int) (((from % L) + L) % L);
+    const int startPos = (int) (from % cap);
 
     for (int ch = 0; ch < 6; ++ch)
     {
-        const float* src = scopeData.data() + (size_t) ch * L;
-        float* dst = out + (size_t) ch * n;
+        const std::atomic<float>* src = scopeData.get() + (size_t) ch * (size_t) cap;
+        float* dst = out + (size_t) ch * (size_t) n;
+        int pos = startPos;
 
-        // Copy with ring wrap handled as at most two contiguous chunks.
-        const int first = std::min (n, L - startPos);
-        std::memcpy (dst, src + startPos, (size_t) first * sizeof (float));
-        if (n > first)
-            std::memcpy (dst + first, src, (size_t) (n - first) * sizeof (float));
+        for (int i = 0; i < n; ++i)
+        {
+            dst[i] = src[pos].load (std::memory_order_acquire);
+
+            if (++pos == cap)
+                pos = 0;
+        }
     }
 
-    return n;
+    // The audio thread may have started the next block(s) during the copy and
+    // reused the oldest slots. Keep only what was still intact afterwards and
+    // close the planes up to the shorter length.
+    const int64_t validFrom = std::max (from, oldestIntact());
+    if (to <= validFrom)
+        return 0;
+
+    const int skip = (int) (validFrom - from);
+    const int kept = n - skip;
+
+    if (skip > 0)
+        for (int ch = 0; ch < 6; ++ch)
+            std::memmove (out + (size_t) ch * (size_t) kept,
+                          out + (size_t) ch * (size_t) n + (size_t) skip,
+                          (size_t) kept * sizeof (float));
+
+    if (actualFromOut != nullptr)
+        *actualFromOut = validFrom;
+
+    return kept;
+}
+
+void IAMDeafAudioProcessor::writeScopePlanes (int firstPlane, const float* srcA, const float* srcB,
+                                              int64_t startAbs, int numSamples) noexcept
+{
+    const int cap = scopeCapacity;
+    std::atomic<float>* const planeA = scopeData.get() + (size_t) firstPlane * (size_t) cap;
+    std::atomic<float>* const planeB = planeA + cap;
+    int pos = (int) (startAbs % cap);
+
+    for (int i = 0; i < numSamples; ++i)
+    {
+        planeA[pos].store (srcA != nullptr ? srcA[i] : 0.0f, std::memory_order_release);
+        planeB[pos].store (srcB != nullptr ? srcB[i] : 0.0f, std::memory_order_release);
+
+        if (++pos == cap)
+            pos = 0;
+    }
 }
 
 //==============================================================================
 void IAMDeafAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::MidiBuffer&)
 {
     juce::ScopedNoDenormals noDenormals;
+
+    // A zero-length block carries no audio (hosts use it to flush parameter
+    // changes): leave the scope, the meters and the published gain reduction
+    // as they are.
+    const int numSamples = buffer.getNumSamples();
+    if (numSamples <= 0)
+        return;
 
     // Beat-grid sync: capture the host transport position at block start, on
     // the audio thread, so editor and audio share one consistent clock.
@@ -254,11 +348,14 @@ void IAMDeafAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce
     // memory), so hold it as a value, not a pointer.
     auto mainIn  = getBusBuffer (buffer, true, 0);
     auto mainOut = getBusBuffer (buffer, false, 0);
-    const int numSamples = buffer.getNumSamples();
 
-    // Absolute sample position of the first sample of this block (before the
-    // ring capture advances the write head). Used by the scope-sync detectors.
+    // Absolute sample position of the first sample of this block (the write
+    // head only advances once the block is complete in the scope ring).
     const int64_t blockStartAbs = scopeTotalWritten.load ();
+
+    // The scope ring and the loudness meter are allocated by prepareToPlay;
+    // a block that arrives before it is processed but not captured or metered.
+    const bool prepared = scopeCapacity > 0;
 
     // ---------------------------------------------------------------------
     // Determine whether the host connected the sidechain bus (second input bus).
@@ -284,7 +381,7 @@ void IAMDeafAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce
 
     // Raw sidechain bus view (input bus index 1). getBusBuffer returns a view
     // that references the host's memory, so the pointers stay valid for the
-    // whole block (and for the scope capture further below).
+    // whole block.
     const float* scL = nullptr;
     const float* scR = nullptr;
     if (scConnected)
@@ -292,6 +389,59 @@ void IAMDeafAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce
         const auto scIn = getBusBuffer (buffer, true, 1);
         scL = scIn.getReadPointer (0);
         scR = scIn.getReadPointer (1);
+    }
+
+    // ---------------------------------------------------------------------
+    // Oscilloscope capture, part 1: dry main input and raw sidechain bus.
+    // The main input and output buses share the same host channels and the
+    // engine works in place, so the dry signal has to be captured before the
+    // engine runs. Dry + SC let the editor re-render the frozen audio with
+    // the current settings while paused (preview mode).
+    if (prepared)
+    {
+        // Announce the ring slots this block reuses before touching them.
+        scopeWriteEnd.store (blockStartAbs + numSamples);
+
+        writeScopePlanes (0, mainIn.getReadPointer (0), mainIn.getReadPointer (1),
+                          blockStartAbs, numSamples);
+        writeScopePlanes (4, scL, scR, blockStartAbs, numSamples);
+    }
+
+    // ---------------------------------------------------------------------
+    // Scope-sync detector: transients on the detection source (sidechain
+    // bus, or the main input in internal mode). Runs before the engine so
+    // that internal mode sees the dry input, not the ducked output. Purely
+    // visual - never touches the audio path.
+    {
+        const float coefFast = 1.0f - std::exp (-1.0f / (float) (0.001 * sampleRate));
+        const float coefSlow = 1.0f - std::exp (-1.0f / (float) (0.150 * sampleRate));
+        const int64_t rearmTrig = (int64_t) (0.04 * sampleRate);
+
+        const float* mainLp = mainIn.getReadPointer (0);
+        const float* mainRp = mainIn.getReadPointer (1);
+
+        const float* syncL = internal ? mainLp : (scConnected ? scL : nullptr);
+        const float* syncR = internal ? mainRp : (scConnected ? scR : nullptr);
+
+        for (int i = 0; i < numSamples; ++i)
+        {
+            const int64_t abs = blockStartAbs + i;
+
+            if (syncL == nullptr)
+                continue;
+
+            const float x = std::max (std::abs (syncL[i]), std::abs (syncR[i]));
+            scFastLevel += (x - scFastLevel) * coefFast;
+            scSlowLevel += (x - scSlowLevel) * coefSlow;
+
+            if (x > scSlowLevel * 4.0f + 0.002f && x > 0.02f
+                && abs - lastTriggerAbs > rearmTrig)
+            {
+                scopeTriggerPos.store (abs);
+                scopeTriggerSeq.fetch_add (1, std::memory_order_release);
+                lastTriggerAbs = abs;
+            }
+        }
     }
 
     // ---------------------------------------------------------------------
@@ -331,8 +481,9 @@ void IAMDeafAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce
     monoSamples.fetch_add (numSamples);
 
     // Polarity invert: null-test aid - flip the final output so a duplicated,
-    // polarity-inverted track sums to silence against the dry signal.
-    if (*apvts.getRawParameterValue (polarityID) > 0.5f)
+    // polarity-inverted track sums to silence against the dry signal. Not
+    // applied while bypassed: bypass is a bit-exact pass-through.
+    if (! bypass && *apvts.getRawParameterValue (polarityID) > 0.5f)
     {
         float* oL = mainOut.getWritePointer (0);
         float* oR = mainOut.getWritePointer (1);
@@ -345,71 +496,19 @@ void IAMDeafAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce
     }
 
     // ---------------------------------------------------------------------
-    // Oscilloscope capture, six planes: dry main input, processed output and
-    // the raw sidechain bus. Dry + SC let the editor re-render the frozen
-    // audio with the current settings while paused (preview mode).
+    // Oscilloscope capture, part 2: the final output (post mix / trim /
+    // polarity), at the same ring positions as the dry and sidechain planes.
+    // Raising the write head then publishes all six planes of the block.
+    if (prepared)
     {
-        const juce::SpinLock::ScopedLockType lock (scopeLock);
-
-        const float* dryL = mainIn.getReadPointer (0);
-        const float* dryR = mainIn.getReadPointer (1);
-        const float* outL = mainOut.getReadPointer (0);
-        const float* outR = mainOut.getReadPointer (1);
-        const int L = scopeRingLength;
-
-        for (int i = 0; i < numSamples; ++i)
-        {
-            const int pos = (scopeWritePos + i) % L;
-            scopeData[(size_t) 0 * L + pos] = dryL[i];
-            scopeData[(size_t) 1 * L + pos] = dryR[i];
-            scopeData[(size_t) 2 * L + pos] = outL[i];
-            scopeData[(size_t) 3 * L + pos] = outR[i];
-            scopeData[(size_t) 4 * L + pos] = scL != nullptr ? scL[i] : 0.0f;
-            scopeData[(size_t) 5 * L + pos] = scR != nullptr ? scR[i] : 0.0f;
-        }
-
-        scopeWritePos = (scopeWritePos + numSamples) % L;
-        scopeTotalWritten.fetch_add (numSamples, std::memory_order_relaxed);
-    }
-
-    // ---------------------------------------------------------------------
-    // Scope-sync detector: transients on the detection source (sidechain
-    // bus, or the main input in internal mode). Purely visual - never
-    // touches the audio path.
-    {
-        const float coefFast = 1.0f - std::exp (-1.0f / (float) (0.001 * sampleRate));
-        const float coefSlow = 1.0f - std::exp (-1.0f / (float) (0.150 * sampleRate));
-        const int64_t rearmTrig = (int64_t) (0.04 * sampleRate);
-
-        const float* mainLp = mainIn.getReadPointer (0);
-        const float* mainRp = mainIn.getReadPointer (1);
-
-        const float* syncL = internal ? mainLp : (scConnected ? scL : nullptr);
-        const float* syncR = internal ? mainRp : (scConnected ? scR : nullptr);
-
-        for (int i = 0; i < numSamples; ++i)
-        {
-            const int64_t abs = blockStartAbs + i;
-
-            if (syncL == nullptr)
-                continue;
-
-            const float x = std::max (std::abs (syncL[i]), std::abs (syncR[i]));
-            scFastLevel += (x - scFastLevel) * coefFast;
-            scSlowLevel += (x - scSlowLevel) * coefSlow;
-
-            if (x > scSlowLevel * 4.0f + 0.002f && x > 0.02f
-                && abs - lastTriggerAbs > rearmTrig)
-            {
-                scopeTriggerPos.store (abs);
-                scopeTriggerSeq.fetch_add (1, std::memory_order_release);
-                lastTriggerAbs = abs;
-            }
-        }
+        writeScopePlanes (2, mainOut.getReadPointer (0), mainOut.getReadPointer (1),
+                          blockStartAbs, numSamples);
+        scopeTotalWritten.store (blockStartAbs + numSamples);
     }
 
     // ---------------------------------------------------------------------
     // Loudness metering on the final output (post mix / trim / polarity).
+    if (prepared)
     {
         const float* mL = mainOut.getReadPointer (0);
         const float* mR = mainOut.getReadPointer (1);
@@ -437,14 +536,30 @@ juce::AudioProcessorEditor* IAMDeafAudioProcessor::createEditor()
 //==============================================================================
 void IAMDeafAudioProcessor::getStateInformation (juce::MemoryBlock& destData)
 {
-    if (auto xml = apvts.state.createXml(); xml != nullptr)
+    // copyState() first flushes pending parameter changes into the tree and
+    // takes the APVTS lock; apvts.state on its own can lag behind the
+    // parameters.
+    if (auto xml = apvts.copyState().createXml(); xml != nullptr)
         copyXmlToBinary (*xml, destData);
 }
 
 void IAMDeafAudioProcessor::setStateInformation (const void* data, int sizeInBytes)
 {
-    if (auto xml = getXmlFromBinary (data, sizeInBytes); xml != nullptr)
-        apvts.replaceState (juce::ValueTree::fromXml (*xml));
+    auto xml = getXmlFromBinary (data, sizeInBytes);
+
+    // Only accept this plug-in's own state tree.
+    if (xml == nullptr || ! xml->hasTagName (apvts.state.getType()))
+        return;
+
+    auto newState = juce::ValueTree::fromXml (*xml);
+
+    // A NaN value passes every range clamp and would reach the audio path:
+    // drop such entries, which makes APVTS load the parameter's default.
+    for (int i = newState.getNumChildren(); --i >= 0;)
+        if (std::isnan ((double) newState.getChild (i).getProperty ("value")))
+            newState.removeChild (i, nullptr);
+
+    apvts.replaceState (newState);
 }
 
 //==============================================================================

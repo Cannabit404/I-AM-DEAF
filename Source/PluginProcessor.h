@@ -4,7 +4,8 @@
 #include "DuckingEngine.h"
 #include "LoudnessMeter.h"
 #include <atomic>
-#include <vector>
+#include <cstdint>
+#include <memory>
 
 class IAMDeafAudioProcessor : public juce::AudioProcessor
 {
@@ -84,21 +85,40 @@ public:
     // The ring buffers hold about scopeSeconds of audio at the current rate.
     static constexpr double scopeSeconds = 4.0;
 
-    int getScopeRingLength() const { return scopeRingLength; }
+    // Length of the history the ring offers, in samples per plane.
+    int getScopeRingLength() const { return scopeRingLength.load(); }
 
-    // Copies up to count samples starting at the absolute sample position
-    // fromAbs into out, laid out as six consecutive planes of the returned
-    // count: [dryL, dryR, outL, outR, scL, scR]. Older history than the ring
-    // holds is not available; the call returns the number of samples copied
-    // (0 when fromAbs is entirely out of range). Positions at or beyond the
-    // current write head are likewise not available.
-    int readScopeSpan (float* out, int64_t fromAbs, int count) const;
+    // Changes whenever prepareToPlay starts a new ring (see readScopeSpan):
+    // a copy of the history taken before then no longer matches the ring.
+    uint32_t getScopeRingEpoch() const { return scopeRingEpoch.load(); }
+
+    // Copies up to count samples starting at absolute sample position fromAbs
+    // into out as six consecutive planes [dryL, dryR, outL, outR, scL, scR],
+    // each plane exactly <return value> samples long (plane k starts at
+    // out + k * returnValue); out needs room for 6 * count floats. Returns the
+    // number of samples copied (0 if none). If actualFromOut is non-null it
+    // receives the absolute position of the first copied sample, which can be
+    // later than fromAbs when the ring no longer holds the start of the
+    // requested range (fromAbs itself when nothing was copied).
+    //
+    // Readable are the positions from 0 up to (not including)
+    // getScopeTotalWritten() that are at most about one ring length old.
+    // A prepareToPlay that changes neither the sample rate nor the size of
+    // the ring keeps its contents; any other starts a new ring, and whatever
+    // was captured before it reads as silence. dry is the main input before
+    // processing, out the final output (post trim and polarity). Never blocks
+    // the audio thread.
+    int readScopeSpan (float* out, int64_t fromAbs, int count, int64_t* actualFromOut = nullptr) const;
 
     // Beat-grid sync: the host's PPQ position at absolute ring sample S equals
     // getScopeBeatOffset() + S / samplesPerBeat. Captured on the audio thread
     // from the host playhead; meaningful only while the flag is set.
     double getScopeBeatOffset() const   { return scopeBeatOffset.load(); }
     bool isScopeBeatOffsetValid() const { return scopeBeatOffsetValid.load(); }
+
+    // Absolute position of the write head: the number of samples captured
+    // since the plug-in was created. It keeps counting across prepareToPlay,
+    // so a position never refers to two different samples.
     int64_t getScopeTotalWritten() const { return scopeTotalWritten.load(); }
 
     // Scope-sync events, published by the audio thread. The seq counters
@@ -132,12 +152,35 @@ private:
     // across blocks; the editor's paused preview runs its own instance.
     DuckingEngine duckEngine;
 
-    // Scope ring buffers, six planes of ringLength samples each:
+    // Scope ring, six planes of scopeCapacity samples each:
     // 0 = dryL, 1 = dryR, 2 = outL, 3 = outR, 4 = scL, 5 = scR
-    mutable juce::SpinLock scopeLock;
-    std::vector<float> scopeData;
-    int scopeRingLength = 8192;
-    int scopeWritePos = 0;
+    // The sample at absolute position p sits at index p % scopeCapacity of
+    // its plane.
+    //
+    // The audio thread is the only writer and takes no lock. For every block
+    // it first raises scopeWriteEnd to the end of the block (announcing which
+    // slots it is about to reuse), then writes the samples, then publishes
+    // them by raising scopeTotalWritten. A reader copies positions below
+    // scopeTotalWritten and afterwards discards everything older than
+    // scopeWriteEnd - scopeCapacity, i.e. every slot the writer may have
+    // started to reuse during the copy. The samples are atomics so that this
+    // overlap is not a data race; release stores and acquire loads make a
+    // reader that sees a reused slot also see the raised scopeWriteEnd.
+    //
+    // scopeCapacity exceeds the advertised scopeRingLength by a guard region,
+    // so the newest scopeRingLength samples stay readable while a block is in
+    // flight.
+    //
+    // scopeResizeLock keeps prepareToPlay (which replaces the buffer when the
+    // sample rate or the capacity changes) apart from readers. processBlock
+    // never takes it: the host does not run prepareToPlay and processBlock
+    // concurrently.
+    juce::CriticalSection scopeResizeLock;
+    std::unique_ptr<std::atomic<float>[]> scopeData;
+    int scopeCapacity = 0;                          // 0 until prepareToPlay
+    std::atomic<int> scopeRingLength { 8192 };
+    std::atomic<uint32_t> scopeRingEpoch { 0 };
+    std::atomic<int64_t> scopeWriteEnd { 0 };
     std::atomic<int64_t> scopeTotalWritten { 0 };
     std::atomic<double> scopeBeatOffset { 0.0 };
     std::atomic<bool> scopeBeatOffsetValid { false };
@@ -167,6 +210,12 @@ private:
     std::atomic<int64_t> monoSamples { 0 };
     std::atomic<int64_t> tailCutFlashUntil { 0 };
     std::atomic<uint64_t> lastSeenForceCount { 0 };
+
+    // Audio thread only: writes numSamples of two adjacent scope planes
+    // (firstPlane from srcA, firstPlane + 1 from srcB; nullptr = silence),
+    // starting at absolute position startAbs. Requires scopeCapacity > 0.
+    void writeScopePlanes (int firstPlane, const float* srcA, const float* srcB,
+                           int64_t startAbs, int numSamples) noexcept;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (IAMDeafAudioProcessor)
 };

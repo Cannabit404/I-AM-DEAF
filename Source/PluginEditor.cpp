@@ -361,6 +361,17 @@ namespace
             }
         }
     }
+
+    //========================================================================
+    // One-shot parameter edit (click, wheel step, preset, reset): hosts need
+    // the begin/end gesture pair around it to record automation and to group
+    // the change into a single undo step.
+    void setValueAsCompleteGesture (juce::AudioProcessorParameter& param, float newNormalisedValue)
+    {
+        param.beginChangeGesture();
+        param.setValueNotifyingHost (newNormalisedValue);
+        param.endChangeGesture();
+    }
 } // namespace
 
 //==============================================================================
@@ -377,6 +388,14 @@ Knob::Knob (juce::AudioProcessorValueTreeState& vts,
       defaultValue (defaultValue)
 {
     setInterceptsMouseClicks (true, true);
+}
+
+Knob::~Knob()
+{
+    // Destroyed mid-drag (editor closed with the button still held): the
+    // host must not be left with an open gesture.
+    if (gestureOpen && param != nullptr)
+        param->endChangeGesture();
 }
 
 void Knob::paint (juce::Graphics& g)
@@ -460,7 +479,12 @@ void Knob::mouseDown (const juce::MouseEvent& e)
     toFront (true);
     dragStartY    = e.getPosition().getY();
     dragStartNorm = param->getNormalisableRange().convertTo0to1 (param->get());
-    param->beginChangeGesture();
+
+    if (! gestureOpen)
+    {
+        param->beginChangeGesture();
+        gestureOpen = true;
+    }
 }
 
 void Knob::mouseDrag (const juce::MouseEvent& e)
@@ -477,14 +501,18 @@ void Knob::mouseDrag (const juce::MouseEvent& e)
 
 void Knob::mouseUp (const juce::MouseEvent&)
 {
-    if (param == nullptr) return;
+    if (param == nullptr || ! gestureOpen) return;
+
     param->endChangeGesture();
+    gestureOpen = false;
 }
 
 void Knob::mouseDoubleClick (const juce::MouseEvent&)
 {
     if (param == nullptr) return;
-    param->setValueNotifyingHost (param->getNormalisableRange().convertTo0to1 (defaultValue));
+
+    // Arrives after mouseUp has closed the drag gesture, so it needs its own.
+    setValueAsCompleteGesture (*param, param->getNormalisableRange().convertTo0to1 (defaultValue));
 }
 
 void Knob::mouseWheelMove (const juce::MouseEvent& e, const juce::MouseWheelDetails& wheel)
@@ -501,7 +529,12 @@ void Knob::mouseWheelMove (const juce::MouseEvent& e, const juce::MouseWheelDeta
 
     const auto& range = param->getNormalisableRange();
     const float norm  = range.convertTo0to1 (param->get());
-    param->setValueNotifyingHost (juce::jlimit (0.0f, 1.0f, norm + step));
+    const float newNorm = juce::jlimit (0.0f, 1.0f, norm + step);
+
+    if (gestureOpen)
+        param->setValueNotifyingHost (newNorm);   // mid-drag: part of the drag's gesture
+    else
+        setValueAsCompleteGesture (*param, newNorm);
 }
 
 //==============================================================================
@@ -554,7 +587,7 @@ void SegToggle::mouseDown (const juce::MouseEvent& e)
     if (param == nullptr) return;
 
     const int index = (e.getPosition().getX() < getWidth() / 2) ? 0 : 1;
-    param->setValueNotifyingHost (static_cast<float> (index)); // range is 0..1
+    setValueAsCompleteGesture (*param, static_cast<float> (index)); // range is 0..1
     repaint();
 }
 
@@ -627,7 +660,7 @@ IAMDeafAudioProcessorEditor::IAMDeafAudioProcessorEditor (IAMDeafAudioProcessor&
     filterOnBtn.setButtonText ("Sidechain Filter");
     filterOnBtn.setClickingTogglesState (true);
 
-    knobFront.setTooltip ("Front Cut: max hold per engagement - ducking never stays engaged longer than this (0 = off). Re-arms when the level drops below threshold.");
+    knobFront.setTooltip ("Front Cut: max hold per engagement - ducking never stays engaged longer than this (0 = off). Re-arms on a new hit or when the level drops below threshold.");
 
     // ---- Right side ----
     addAndMakeVisible (viewToggle);
@@ -742,7 +775,7 @@ IAMDeafAudioProcessorEditor::IAMDeafAudioProcessorEditor (IAMDeafAudioProcessor&
                         const juce::String& id, bool on)
         {
             if (auto* p = vts.getParameter (id))
-                p->setValueNotifyingHost (on ? 1.0f : 0.0f);
+                setValueAsCompleteGesture (*p, on ? 1.0f : 0.0f);
         };
 
         setT (apvts, IAMDeafAudioProcessor::trMainSumID, all || mainOnly || sumsOnly);
@@ -756,15 +789,22 @@ IAMDeafAudioProcessorEditor::IAMDeafAudioProcessorEditor (IAMDeafAudioProcessor&
         tracePresetCombo.setSelectedItemIndex (-1, juce::dontSendNotification);
     };
 
+    // ComboBox item IDs must be non-zero (0 means "nothing selected"), so the
+    // ID is the preset index + 1.
     for (int i = 0; i < numWindowPresets; ++i)
-        windowCombo.addItem (windowPresets[i].name, i);
+        windowCombo.addItem (windowPresets[i].name, i + 1);
 
-    windowCombo.setSelectedItemIndex (windowPresetIndex());
+    // Showing the parameter's value is not an edit: no change notification.
+    windowComboIndex = windowPresetIndex();
+    windowCombo.setSelectedId (windowComboIndex + 1, juce::dontSendNotification);
     windowCombo.onChange = [this]
     {
-        const int idx = windowCombo.getSelectedItemIndex();
-        if (idx >= 0)
-            setParam (IAMDeafAudioProcessor::scopeWinID, (float) idx);
+        const int id = windowCombo.getSelectedId();   // 0 = none
+        if (id > 0)
+        {
+            windowComboIndex = id - 1;
+            setParam (IAMDeafAudioProcessor::scopeWinID, (float) windowComboIndex);
+        }
     };
 
     presetsBtn.onClick = [this]
@@ -773,11 +813,15 @@ IAMDeafAudioProcessorEditor::IAMDeafAudioProcessorEditor (IAMDeafAudioProcessor&
         for (int i = 0; i < (int) std::size (factoryPresets); ++i)
             menu.addItem (i + 1, factoryPresets[i].name);
 
+        // The menu is its own desktop window and can outlive the editor.
+        const juce::Component::SafePointer<IAMDeafAudioProcessorEditor> safeThis (this);
+
         menu.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (presetsBtn),
-                            [this] (int result)
+                            [safeThis] (int result)
                             {
-                                if (result >= 1 && result <= (int) std::size (factoryPresets))
-                                    applyPreset (result - 1);
+                                if (auto* editor = safeThis.getComponent())
+                                    if (result >= 1 && result <= (int) std::size (factoryPresets))
+                                        editor->applyPreset (result - 1);
                             });
     };
 
@@ -808,7 +852,7 @@ IAMDeafAudioProcessorEditor::~IAMDeafAudioProcessorEditor()
 void IAMDeafAudioProcessorEditor::setParam (const juce::String& paramID, float value)
 {
     if (auto* param = dynamic_cast<juce::AudioParameterFloat*> (apvts.getParameter (paramID)))
-        param->setValueNotifyingHost (param->getNormalisableRange().convertTo0to1 (value));
+        setValueAsCompleteGesture (*param, param->getNormalisableRange().convertTo0to1 (value));
 }
 
 void IAMDeafAudioProcessorEditor::applyPreset (int presetID)
@@ -872,10 +916,7 @@ void IAMDeafAudioProcessorEditor::resized()
 
     detectionToggle.setBounds (20, 140, 220, 26);
 
-    // 4-across row: Attack / Release / Front Cut / Tail Cut. Front Cut sits
-    // in the old Tail Cut slot (from-start max-hold behavior); Tail Cut is
-    // the predicted right-to-left cut. Row shrunk to 76 px to make room for
-    // the offset-arrow strip below the Tail Cut column.
+    // 3-across row: Attack / Release / Front Cut (max hold per engagement).
     knobAttack.setBounds  (20,  176, 70, 88);
     knobRelease.setBounds (95,  176, 70, 88);
     knobFront.setBounds   (170, 176, 70, 88);
@@ -973,8 +1014,9 @@ void IAMDeafAudioProcessorEditor::drawGainMeter (juce::Graphics& g, juce::Rectan
     g.setColour (juce::Colour (0xFF2A2A30));
     g.fillRoundedRectangle (r, 4.0f);
 
-    // Bar (gain reduction is <= 0 dB; show up to 40 dB of reduction)
-    const float fraction = juce::jlimit (0.0f, 1.0f, -grSmoothed / 40.0f);
+    // Bar (the processor reports gain reduction as positive dB; full width
+    // = 40 dB of reduction)
+    const float fraction = juce::jlimit (0.0f, 1.0f, grSmoothed / 40.0f);
     if (fraction > 0.003f)
     {
         auto bar = r.reduced (3.0f).withWidth (r.reduced (3.0f).getWidth() * fraction);
@@ -1465,7 +1507,25 @@ void IAMDeafAudioProcessorEditor::drawScope (juce::Graphics& g, juce::Rectangle<
             }
         }
 
-        // ---- Front-cut chip ("FC"), top-right corner ----        // Lights up ~400 ms after a Front Cut force-release.        if (audioProcessor.isCutFlashActive ())        {            const float cw = 34.0f, chh = 15.0f;            const float cx = r.getRight() - cw - 6.0f;            const float cy = r.getY() + 6.0f;            g.setColour (juce::Colour (0xFF0A0A0C).withAlpha (0.80f));            g.fillRoundedRectangle (cx, cy, cw, chh, 4.0f);            g.setColour (juce::Colour (0xFFCE93D8).withAlpha (0.9f));            g.drawRoundedRectangle (cx, cy, cw, chh, 4.0f, 1.0f);            g.setFont (juce::Font (juce::FontOptions (9.0f, juce::Font::bold)));            g.drawText ("FC", (int) cx, (int) cy + 1, (int) cw, (int) chh - 2,                        juce::Justification::centred);        }
+        // ---- Front-cut chip ("FC"), top-right corner ----
+        // Lights up ~400 ms after a Front Cut force-release. It follows the
+        // live audio, and the pause badge uses the same corner, so it is not
+        // drawn while paused.
+        if (!paused && audioProcessor.isCutFlashActive ())
+        {
+            const float cw = 34.0f, chh = 15.0f;
+            const float cx = r.getRight() - cw - 6.0f;
+            const float cy = r.getY() + 6.0f;
+
+            g.setColour (juce::Colour (0xFF0A0A0C).withAlpha (0.80f));
+            g.fillRoundedRectangle (cx, cy, cw, chh, 4.0f);
+            g.setColour (juce::Colour (0xFFCE93D8).withAlpha (0.9f));
+            g.drawRoundedRectangle (cx, cy, cw, chh, 4.0f, 1.0f);
+            g.setFont (juce::Font (juce::FontOptions (9.0f, juce::Font::bold)));
+            g.drawText ("FC", (int) cx, (int) cy + 1, (int) cw, (int) chh - 2,
+                        juce::Justification::centred);
+        }
+
         // ---- GR preview overlay (paused + previewed): the offline gain
         // envelope as a thin green line, -60 dB at the bottom of the scale ----
         if (paused && previewValid && !stack && frozenLen > 0)
@@ -1509,7 +1569,8 @@ void IAMDeafAudioProcessorEditor::drawScope (juce::Graphics& g, juce::Rectangle<
 
     if (paused)
     {
-        const double secs = nSamples / audioProcessor.getSampleRate();
+        const double sr = audioProcessor.getSampleRate();   // 0 until the host prepares the plug-in
+        const double secs = sr > 0.0 ? nSamples / sr : 0.0;
         g.drawText (windowPresets[winIdx].name + "  -  " + juce::String (secs, 3) + " s  -  frozen "
                      + juce::String (pausedZoom, 1) + "x",
                     (int) (r.getX() + 8), (int) (r.getY() + 5), 280, 13,
@@ -1569,12 +1630,15 @@ void IAMDeafAudioProcessorEditor::drawScope (juce::Graphics& g, juce::Rectangle<
 void IAMDeafAudioProcessorEditor::drawScopeGrid (juce::Graphics& g, const juce::Rectangle<int> area,
                                                  double startAbs, double nSamples) const
 {
-    if (nSamples < 1.0)
+    // The sample rate is 0 until the host prepares the plug-in; without it
+    // there is no time axis to draw (and every interval below divides by it).
+    const double sr = audioProcessor.getSampleRate();
+
+    if (nSamples < 1.0 || sr <= 0.0)
         return;
 
     auto r = area.toFloat();
     const bool beatMode = getParamValue (IAMDeafAudioProcessor::scopeGridID) < 0.5f;
-    const double sr = audioProcessor.getSampleRate();
 
     const auto xOf = [&] (double absPos)
     {
@@ -1756,13 +1820,17 @@ juce::Rectangle<int> IAMDeafAudioProcessorEditor::scopeArea() const
 //==============================================================================
 void IAMDeafAudioProcessorEditor::updateMirror()
 {
+    // Read before anything is copied: a ring that is replaced during this
+    // call then still shows up as a new epoch on the next tick.
+    const uint32_t epoch = audioProcessor.getScopeRingEpoch();
     const int64_t head = audioProcessor.getScopeTotalWritten();
     const int L = audioProcessor.getScopeRingLength();
 
-    // Full resync needed when the mirror was never built, the ring length
-    // changed (sample rate), the write head went backwards (prepareToPlay),
-    // or the timer stalled so long that fresh samples would be lost.
-    const bool needResync = ! mirrorValid || L != mirrorRingLen || head < mirrorAbsEnd
+    // Full resync needed when the mirror was never built, the processor
+    // started a new ring (its old contents now read as silence) or changed
+    // the ring length (sample rate), or the timer stalled so long that fresh
+    // samples would be lost. The write head never goes backwards.
+    const bool needResync = ! mirrorValid || L != mirrorRingLen || epoch != mirrorRingEpoch
                          || (head - mirrorAbsEnd) > (int64_t) L - 64;
 
     if (needResync)
@@ -1770,11 +1838,23 @@ void IAMDeafAudioProcessorEditor::updateMirror()
         const int64_t from = std::max<int64_t> (0, head - L);
         const int n = (int) (head - from);
 
-        mirrorRingLen = L;
-        mirrorBuf.assign ((size_t) L * 6, 0.0f);
-        spanTmp.assign ((size_t) juce::jmax (n, 1) * 6, 0.0f);
+        spanTmp.resize ((size_t) juce::jmax (n, 1) * 6);
 
-        const int got = (n > 0) ? audioProcessor.readScopeSpan (spanTmp.data(), from, n) : 0;
+        // The audio thread keeps writing, so the read may return fewer
+        // samples than requested and start later: the planes are packed at
+        // the returned count and begin at gotFrom.
+        int64_t gotFrom = from;
+        const int got = (n > 0) ? audioProcessor.readScopeSpan (spanTmp.data(), from, n, &gotFrom) : 0;
+
+        if (n > 0 && got <= 0)
+        {
+            mirrorValid = false;   // nothing readable yet - retry on the next tick
+            return;
+        }
+
+        mirrorRingLen = L;
+        mirrorRingEpoch = epoch;
+        mirrorBuf.assign ((size_t) L * 6, 0.0f);
 
         for (int ch = 0; ch < 6; ++ch)
         {
@@ -1783,14 +1863,14 @@ void IAMDeafAudioProcessorEditor::updateMirror()
 
             for (int i = 0; i < got; ++i)
             {
-                const int64_t abs = from + i;
+                const int64_t abs = gotFrom + i;
                 dst[(size_t) (((abs % L) + L) % L)] = src[i];
             }
         }
 
-        mirrorValidFrom = from;
-        mirrorAbsEnd = head;
-        mirrorValid = (got == n);
+        mirrorValidFrom = gotFrom;
+        mirrorAbsEnd = gotFrom + got;
+        mirrorValid = true;
         return;
     }
 
@@ -1803,13 +1883,20 @@ void IAMDeafAudioProcessorEditor::updateMirror()
     const int newCount = (int) newCount64;
     spanTmp.resize ((size_t) newCount * 6);
 
-    const int got = audioProcessor.readScopeSpan (spanTmp.data(), mirrorAbsEnd, newCount);
-    if (got != newCount)
+    int64_t gotFrom = mirrorAbsEnd;
+    const int got = audioProcessor.readScopeSpan (spanTmp.data(), mirrorAbsEnd, newCount, &gotFrom);
+
+    if (got <= 0)
+        return;                // nothing readable right now - retry on the next tick
+
+    if (gotFrom != mirrorAbsEnd)
     {
-        mirrorValid = false;   // desynced - full resync on the next tick
+        mirrorValid = false;   // gap after the mirrored data - full resync on the next tick
         return;
     }
 
+    // A short read is still contiguous with the mirror; the planes are
+    // packed at the returned count.
     for (int ch = 0; ch < 6; ++ch)
     {
         const float* src = spanTmp.data() + (size_t) ch * got;
@@ -1828,21 +1915,31 @@ void IAMDeafAudioProcessorEditor::updateMirror()
         }
     }
 
-    mirrorAbsEnd = head;
+    mirrorAbsEnd += got;
     mirrorValidFrom = std::max (mirrorValidFrom, mirrorAbsEnd - mirrorRingLen);
 }
 
 void IAMDeafAudioProcessorEditor::freezeScope()
 {
+    const int L = juce::jmax (0, audioProcessor.getScopeRingLength());
+
+    // Size the buffer for a full ring before reading the write head, so no
+    // large allocation sits between the head read and the copy.
+    frozenBuf.resize ((size_t) L * 6);
+
     const int64_t head = audioProcessor.getScopeTotalWritten();
-    const int L = audioProcessor.getScopeRingLength();
+    const int want = (int) juce::jlimit<int64_t> (0, (int64_t) L, head);
 
-    frozenLen = (int) juce::jmin<int64_t> ((int64_t) L, head);
-    frozenValidFrom = head - frozenLen;
-    frozenBuf.assign ((size_t) juce::jmax (0, frozenLen) * 6, 0.0f);
+    // The audio thread keeps writing, so the read may return fewer samples
+    // than requested and start later. The six planes are packed at the
+    // returned count, which therefore becomes the frozen plane length.
+    const int64_t from = head - want;
+    int64_t gotFrom = from;
+    const int got = (want > 0) ? audioProcessor.readScopeSpan (frozenBuf.data(), from, want, &gotFrom) : 0;
 
-    if (frozenLen > 0)
-        audioProcessor.readScopeSpan (frozenBuf.data(), frozenValidFrom, frozenLen);
+    frozenLen = juce::jmax (0, got);
+    frozenValidFrom = (frozenLen > 0) ? gotFrom : head;
+    frozenBuf.resize ((size_t) frozenLen * 6);
 
     // Transport state at freeze time - the frozen grid must not drift.
     frozenBpm = hostBpm;
@@ -1872,7 +1969,7 @@ void IAMDeafAudioProcessorEditor::runPreview()
     const double sr = audioProcessor.getSampleRate();
 
     // Re-render only when a relevant setting changed.
-    std::array<float, 14> now{};
+    std::array<float, 15> now{};
     now[0]  = getParamValue (IAMDeafAudioProcessor::thresholdID);
     now[1]  = getParamValue (IAMDeafAudioProcessor::ratioID);
     now[2]  = getParamValue (IAMDeafAudioProcessor::attackID);
@@ -1887,6 +1984,7 @@ void IAMDeafAudioProcessorEditor::runPreview()
     now[11] = getParamValue (IAMDeafAudioProcessor::bypassID);
     now[12] = audioProcessor.isSidechainActive() ? 1.0f : 0.0f;
     now[13] = getParamValue (IAMDeafAudioProcessor::frontCutID);
+    now[14] = getParamValue (IAMDeafAudioProcessor::polarityID);
 
     if (previewCacheValid && previewSrCache == sr
         && std::equal (now.begin(), now.end(), previewParamCache.begin()))
@@ -1929,6 +2027,14 @@ void IAMDeafAudioProcessorEditor::runPreview()
                      previewOutL.data(), previewOutR.data(),
                      previewTrigL.data(), previewTrigR.data(),
                      previewGainDb.data());
+
+    // Polarity is applied to the final output, after the engine - the same
+    // order as the live signal path (bypass passes the input through untouched).
+    if (now[14] >= 0.5f && ! eng.bypass)
+    {
+        for (auto& v : previewOutL) v = -v;
+        for (auto& v : previewOutR) v = -v;
+    }
 
     previewParamCache = now;
     previewSrCache = sr;
@@ -2134,7 +2240,7 @@ void IAMDeafAudioProcessorEditor::mouseWheelMove (const juce::MouseEvent& e, con
         // JUCE convention: positive deltaY = increase = zoom in.
         const float step = (wheel.deltaY > 0.0f ? 0.15f : -0.15f) * (float) fine;
         const float newZoom = juce::jlimit (0.25f, 4.0f, p->get() * (1.0f + step));
-        p->setValueNotifyingHost (p->getNormalisableRange().convertTo0to1 (newZoom));
+        setValueAsCompleteGesture (*p, p->getNormalisableRange().convertTo0to1 (newZoom));
     }
 }
 
@@ -2234,12 +2340,6 @@ void IAMDeafAudioProcessorEditor::timerCallback()
         // the playing flag toggles for a tick or two, and every flicker tick
         // drew the LIVE timebase = one visible grid jump.)
         const bool headStatic = (head == prevHeadSeen);
-
-        if (head < prevHeadSeen)   // prepareToPlay reset the counters
-        {
-            lastSyncTriggerSeq = -1;
-            scTriggerAbs = -1;
-        }
         prevHeadSeen = head;
 
         // Stopped-transport freeze: after 3 static ticks, cache the render
@@ -2345,9 +2445,17 @@ void IAMDeafAudioProcessorEditor::timerCallback()
         startTimerHz (wantRate);
     }
 
-    // Keep the window combo in sync with the parameter (host-side changes).
-    if (windowCombo.getSelectedItemIndex() != windowPresetIndex())
-        windowCombo.setSelectedItemIndex (windowPresetIndex());
+    // Keep the window combo in sync with the parameter (host-side changes),
+    // without a notification so nothing is echoed back to the host. The
+    // parameter is compared with the last selection that was handled, not
+    // with the combo itself: a selection the user has just made reaches
+    // onChange asynchronously and must not be overwritten before it does.
+    const int winIdx = windowPresetIndex();
+    if (winIdx != windowComboIndex)
+    {
+        windowComboIndex = winIdx;
+        windowCombo.setSelectedId (winIdx + 1, juce::dontSendNotification);
+    }
 
     // GR meter keeps updating while the scope is paused
     grSmoothed += (audioProcessor.getGainReductionDb() - grSmoothed) * 0.2f;
