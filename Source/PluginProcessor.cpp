@@ -54,19 +54,11 @@ IAMDeafAudioProcessor::IAMDeafAudioProcessor()
                  std::make_unique<juce::AudioParameterFloat> (
                      juce::ParameterID { outputID, 1 }, "Output",
                      juce::NormalisableRange<float> (-24.0f, 24.0f, 0.1f), 0.0f),
-                 std::make_unique<juce::AudioParameterFloat> (
-                     juce::ParameterID { tailCutID, 1 }, "Tail Cut",
-                     // Skewed for fine resolution at the low end: one-shot
-                     // bodies/gaps live in the 50-300 ms zone.
-                     juce::NormalisableRange<float> (0.0f, 500.0f, 1.0f, 0.3f), 0.0f),
                  std::make_unique<juce::AudioParameterBool> (
                      juce::ParameterID { bypassID, 1 }, "Bypass", false),
                   std::make_unique<juce::AudioParameterFloat> (
                       juce::ParameterID { frontCutID, 1 }, "Front Cut",
                       juce::NormalisableRange<float> (0.0f, 500.0f, 1.0f, 0.3f), 0.0f),
-                  std::make_unique<juce::AudioParameterFloat> (
-                      juce::ParameterID { tailOffID, 1 }, "Tail Offset",
-                      juce::NormalisableRange<float> (-200.0f, 200.0f, 1.0f), 0.0f),
                  // ---- Scope view state ----
                  std::make_unique<juce::AudioParameterFloat> (
                      juce::ParameterID { viewID, 1 }, "Scope View",
@@ -309,9 +301,7 @@ void IAMDeafAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce
     duckEngine.outputDb        = outputDb;
     duckEngine.bypass          = bypass;
     duckEngine.scAvailable     = scConnected;
-    duckEngine.tailCutMs       = *apvts.getRawParameterValue (tailCutID);
     duckEngine.frontCutMs      = *apvts.getRawParameterValue (frontCutID);
-    duckEngine.tailOffsetMs    = *apvts.getRawParameterValue (tailOffID);
 
     duckEngine.processSpan (mainIn.getReadPointer (0), mainIn.getReadPointer (1),
                             scL, scR, numSamples,
@@ -319,7 +309,7 @@ void IAMDeafAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce
 
     grDb.store (std::max (0.0f, -duckEngine.lastGainDb));
 
-    // Tail-cut flash: note each force-release start, light the scope chip ~400 ms.
+    // Front-cut flash: note each force-release start, light the scope chip ~400 ms.
     const uint64_t forceCount = duckEngine.forceStartCount;
     if (forceCount != lastSeenForceCount.load ())
     {
@@ -328,12 +318,6 @@ void IAMDeafAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce
                                  + (int64_t) (0.4 * sampleRate));
     }
     monoSamples.fetch_add (numSamples);
-
-    // Scope diagnostic: dim chip while the Tail Cut budget counts down.
-    tailCutArmed.store (duckEngine.tailCutMs > 0.0f
-                        && duckEngine.releaseStartSample >= 0
-                        && !duckEngine.tailCutLatched
-                        && !duckEngine.forceActive);
 
     // ---------------------------------------------------------------------
     // Oscilloscope capture, six planes: dry main input, processed output and

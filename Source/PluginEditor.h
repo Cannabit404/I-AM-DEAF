@@ -173,9 +173,8 @@ private:
     // Offline preview re-render (paused only): the frozen dry main + sidechain
     // passed through DuckingEngine with the CURRENT settings.
     std::vector<float> previewOutL, previewOutR, previewTrigL, previewTrigR, previewGainDb;
-    std::vector<uint8_t> previewCutFlags;   // per-sample cut flags (shading)
     bool previewValid = false;
-    std::array<float, 16> previewParamCache{};
+    std::array<float, 14> previewParamCache{};
     double previewSrCache = 0.0;
     bool previewCacheValid = false;
 
@@ -227,7 +226,7 @@ private:
 
     // ---- Controls ----
     Knob knobThreshold, knobRatio, knobAttack;
-    Knob knobRelease, knobTail, knobFront, knobMix, knobOutput;
+    Knob knobRelease, knobFront, knobMix, knobOutput;
     Knob knobHpf, knobLpf;
     SegToggle viewToggle, sourceToggle, detectionToggle, triggerToggle;
     SegToggle gridToggle, ampScaleToggle;
@@ -236,13 +235,9 @@ private:
     juce::TextButton trMainSumBtn, trSideSumBtn;
     juce::TextButton trMainLBtn, trMainRBtn, trSideLBtn, trSideRBtn;
     juce::TextButton presetsBtn, pauseBtn, stackBtn, syncBtn, measureBtn, alignBtn, matrixBtn;
-    juce::TextButton btnTailBack, btnTailFwd;   // +/- 1 ms predicted-end nudge
     juce::ComboBox windowCombo;
     juce::ComboBox tracePresetCombo;
     juce::Label scStatusLabel;
-    juce::Label tailOffsetLabel;
-    int vcLastOffset = 0;
-    bool offsetCommitting = false;
 
     // Bindings for the boolean ToggleButton parameters (must outlive the editor).
     std::unique_ptr<juce::AudioProcessorValueTreeState::ButtonAttachment>

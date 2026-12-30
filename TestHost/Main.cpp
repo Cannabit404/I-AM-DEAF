@@ -11,7 +11,7 @@
       Test D  Output trim with no trigger source
       Test E  SC HPF/LPF filtering shapes the sidechain detector
       Test F  offline DuckingEngine reproduces the real-time DSP exactly
-      Test G  Front Cut (max hold) + Tail Cut (silent tail from trigger end)
+      Test G  Front Cut: max hold per engagement
 
     Run:  TestHost.exe [path\to\I Am Deaf.vst3]
 */
@@ -95,9 +95,7 @@ namespace
     const juce::NormalisableRange<float> lpfRange       (1000.0f, 16000.0f, 1.0f, 0.4f);
     const juce::NormalisableRange<float> mixRange       (0.0f, 100.0f, 0.1f);
     const juce::NormalisableRange<float> outputRange    (-24.0f, 24.0f, 0.1f);
-    const juce::NormalisableRange<float> tailCutRange   (0.0f, 500.0f, 1.0f, 0.3f);
     const juce::NormalisableRange<float> frontCutRange  (0.0f, 500.0f, 1.0f, 0.3f);
-    const juce::NormalisableRange<float> tailOffRange   (-200.0f, 200.0f, 1.0f);
 
     // The processor overrides getBypassParameter(), so the VST3 wrapper does
     // NOT add its own 'byps' bool - the plugin's "Bypass" (hashed id) is the
@@ -151,9 +149,7 @@ namespace
         else if (name == "SC LPF")     normalised = lpfRange.convertTo0to1 (actualValue);
         else if (name == "Mix")        normalised = mixRange.convertTo0to1 (actualValue);
         else if (name == "Output")     normalised = outputRange.convertTo0to1 (actualValue);
-        else if (name == "Tail Cut")   normalised = tailCutRange.convertTo0to1 (actualValue);
         else if (name == "Front Cut")  normalised = frontCutRange.convertTo0to1 (actualValue);
-        else if (name == "Tail Offset") normalised = tailOffRange.convertTo0to1 (actualValue);
         else if (name == "Filter On" || name == "Bypass")
             normalised = actualValue > 0.5f ? 1.0f : 0.0f;
         else
@@ -657,28 +653,24 @@ namespace
     }
 
     //==============================================================================
-    // Test G: Front Cut + Tail Cut (two caps, one glide).
+    // Test G: Front Cut - max hold per engagement.
     //
-    // Case 1 - sustained sidechain: Front Cut (max hold per engagement)
-    //   force-releases the duck within its budget even while the trigger
-    //   stays loud; Tail Cut alone is inert here (a drone has no end) and
-    //   the duck holds.
-    // Case 2 - burst then silence: Tail Cut caps the release tail from the
-    //   moment the trigger falls silent (budget runs from the END); Front Cut
-    //   caps one-shots longer than the knob; without either the slow release
-    //   drags the duck on.
+    // Case 1 - sustained sidechain: the duck may never stay engaged longer
+    //   than the budget; without the cut a drone holds it indefinitely.
+    // Case 2 - burst then silence: a one-shot longer than the knob is cut
+    // mid-body; without the cut the slow release drags the duck on.
+    // Parameter export check.
+
 
     void testTailCut (juce::AudioPluginInstance& inst)
     {
-        section ("Test G: front cut (max hold) + tail cut (silent tail)");
+        section ("Test G: front cut max hold per engagement");
 
         constexpr int numBlocks = 6;
 
         // burstBlocks = loud sidechain blocks (numBlocks = fully sustained).
         // Returns the last block's RMS (comfortably past burst end + budget).
-        auto runCase = [&] (float tailCutMs, float frontCutMs,
-                            int burstBlocks, int gapBlocks = 0,
-                            int quietBlocks = 0) -> double
+        auto runCase = [&] (float frontCutMs, int burstBlocks) -> double
         {
             inst.releaseResources();
             inst.prepareToPlay (testSampleRate, blockSize);
@@ -693,7 +685,6 @@ namespace
             setParam (inst, "Mix",       100.0f);
             setParam (inst, "Output",    0.0f);
             setParam (inst, "Bypass",    0.0f);
-            setParam (inst, "Tail Cut",  tailCutMs);
             setParam (inst, "Front Cut", frontCutMs);
 
             juce::MidiBuffer midi;
@@ -705,11 +696,7 @@ namespace
                 buf.clear();
                 fillSine (buf, { 0, 1 }, 0.0316f, 440.0);   // quiet main
                 if (b < burstBlocks)
-                    fillSine (buf, { 2, 3 }, 0.5f, 440.0);   // trigger burst
-                else if (b < burstBlocks + gapBlocks + quietBlocks)
-                    fillSine (buf, { 2, 3 },
-                              b < burstBlocks + gapBlocks ? 0.0f : 0.03f,
-                              440.0);   // silent gap, then quiet onset
+                    fillSine (buf, { 2, 3 }, 0.5f, 440.0);  // trigger burst
 
                 inst.processBlock (buf, midi);
 
@@ -722,171 +709,30 @@ namespace
 
         const double inRms = -33.01;
 
-        // ---- Case 1: sustained sidechain ----
-        // Front Cut (max hold) must force-release even while the trigger
-        // stays loud; Tail Cut alone is inert on a gapless drone.
-        const double susFront = runCase (0.0f,   100.0f, numBlocks);
-        const double susTail  = runCase (100.0f, 0.0f,   numBlocks);
-        const double susNone  = runCase (0.0f,   0.0f,   numBlocks);
+        // ---- Case 1: sustained sidechain, max hold ----
+        const double susFront = runCase (100.0f, numBlocks);
+        const double susNone  = runCase (0.0f,   numBlocks);
 
         std::printf ("  sustained, Front Cut 100 ms : %6.2f dBFS\n", susFront);
-        std::printf ("  sustained, Tail Cut 100 ms  : %6.2f dBFS\n", susTail);
         std::printf ("  sustained, no cut           : %6.2f dBFS\n", susNone);
 
         check (std::abs (inRms - susFront) < 0.5,
                "Front Cut force-releases a sustained duck within the budget");
-        check (inRms - susTail > 10.0,
-               "Tail Cut alone is inert on a gapless drone (duck holds)");
         check (inRms - susNone > 10.0,
                "sustained sidechain holds the duck without any cut");
 
         // ---- Case 2: burst then silence ----
-        const double bsFront = runCase (0.0f,   100.0f, 2);
-        const double bsTail  = runCase (100.0f, 0.0f,   2);
-        const double bsNone  = runCase (0.0f,   0.0f,   2);
+        const double bsFront = runCase (100.0f, 2);
+        const double bsNone  = runCase (0.0f,   2);
 
         std::printf ("  burst+silence, Front Cut 100 : %6.2f dBFS\n", bsFront);
-        std::printf ("  burst+silence, Tail Cut 100  : %6.2f dBFS\n", bsTail);
         std::printf ("  burst+silence, no cut        : %6.2f dBFS\n", bsNone);
 
         check (std::abs (inRms - bsFront) < 0.5,
-               "Front Cut also caps one-shots longer than the knob");
-        check (std::abs (inRms - bsTail) < 0.5,
-               "silent tail capped within the budget after trigger end");
+               "Front Cut cuts a one-shot longer than the knob");
         check (inRms - bsNone > 7.0,
                "slow release keeps the duck alive after the trigger ended");
-
-        // ---- Case 3: safety release at the next onset ----
-        // Loud hit, silent gap, then a QUIET (below-threshold) onset: the
-        // old duck must be cut at the quiet onset instead of bleeding into
-        // it. (The safety keys on the silence -> onset transition.)
-        const double safeOn  = runCase (200.0f, 0.0f, 2, 1, 3);
-        const double safeOff = runCase (0.0f,   0.0f, 2, 1, 3);
-
-        std::printf ("  onset safety, Tail Cut on : %6.2f dBFS\n", safeOn);
-        std::printf ("  onset safety, Tail Cut off: %6.2f dBFS\n", safeOff);
-
-        check (std::abs (inRms - safeOn) < 0.5,
-               "safety release cuts the duck at the next onset (no bleed)");
-        check (inRms - safeOff > 7.0,
-               "without Tail Cut the old duck bleeds into the next onset");
-
-        // ---- Cut flags (paused-preview shading) ----
-        auto runFlags = [&] (float tailCutMs, float frontCutMs) -> uint8_t
-        {
-            DuckingEngine eng;
-            eng.reset();
-            eng.sampleRate  = testSampleRate;
-            eng.thresholdDb = -24.0f;
-            eng.ratio       = 200.0f;
-            eng.useRms      = true;
-            eng.attackMs    = 3.0f;
-            eng.releaseMs   = 1000.0f;
-            eng.mix         = 1.0f;
-            eng.scAvailable = true;
-            eng.tailCutMs   = tailCutMs;
-            eng.frontCutMs  = frontCutMs;
-
-            uint8_t orFlags = 0;
-
-            for (int b = 0; b < numBlocks; ++b)
-            {
-                juce::AudioBuffer<float> buf (4, blockSize);
-                buf.clear();
-                fillSine (buf, { 0, 1 }, 0.0316f, 440.0);
-                if (b < 2)
-                    fillSine (buf, { 2, 3 }, 0.5f, 440.0);
-
-                std::vector<float> oL ((size_t) blockSize), oR ((size_t) blockSize);
-                std::vector<uint8_t> fl ((size_t) blockSize);
-
-                eng.processSpan (buf.getReadPointer (0), buf.getReadPointer (1),
-                                 buf.getReadPointer (2), buf.getReadPointer (3),
-                                 blockSize, oL.data (), oR.data (),
-                                 nullptr, nullptr, nullptr, fl.data ());
-
-                for (uint8_t f : fl)
-                    orFlags |= f;
-            }
-            return orFlags;
-        };
-
-        const uint8_t frontFlags = runFlags (0.0f,   100.0f);
-        const uint8_t tailFlags  = runFlags (100.0f, 0.0f);
-
-        std::printf ("  flags: front %02x  tail %02x\n", frontFlags, tailFlags);
-
-        check ((frontFlags & 0x01) != 0,
-               "front cut flag reaches the preview shading");
-        check ((tailFlags  & 0x02) != 0,
-               "tail cut flag reaches the preview shading");
-
-        // ---- Case 4: tempo prediction (next-onset basis) + offset ----
-        // Periodic hits on a 4-block period (hits 0-1, 4-5, 8-9): the
-        // onset interval is measured at hit 2, so hit 2's tail is cut
-        // TailCut ms before the PREDICTED onset of hit 3. The offset
-        // shifts that predicted timeline in ms steps.
-        auto runPattern = [&] (float tailCutMs, float offsetMs)
-            -> std::pair<double, double>
-        {
-            inst.releaseResources();
-            inst.prepareToPlay (testSampleRate, blockSize);
-
-            setParam (inst, "Trigger",   0.0f);
-            setParam (inst, "Threshold", -24.0f);
-            setParam (inst, "Ratio",     200.0f);
-            setParam (inst, "Detection", 1.0f);
-            setParam (inst, "Filter On", 0.0f);
-            setParam (inst, "Attack",    3.0f);
-            setParam (inst, "Release",   1000.0f);
-            setParam (inst, "Mix",       100.0f);
-            setParam (inst, "Output",    0.0f);
-            setParam (inst, "Bypass",    0.0f);
-            setParam (inst, "Tail Cut",  tailCutMs);
-            setParam (inst, "Front Cut", 0.0f);
-            setParam (inst, "Tail Offset", offsetMs);
-
-            juce::MidiBuffer midi;
-            juce::AudioBuffer<float> buf (4, blockSize);
-            double gapRms = 0.0, gapHeadRms = 0.0;
-
-            for (int b = 0; b < 12; ++b)
-            {
-                buf.clear();
-                fillSine (buf, { 0, 1 }, 0.0316f, 440.0);
-                if ((b % 4) < 2)                       // hits: 0-1 / 4-5 / 8-9
-                    fillSine (buf, { 2, 3 }, 0.5f, 440.0);
-
-                inst.processBlock (buf, midi);
-
-                if (b == 7)                            // gap after the cut
-                    gapRms = rmsDbOf (buf.getReadPointer (0), blockSize);
-                if (b == 6)                            // gap head: offset probe
-                    gapHeadRms = rmsDbOf (buf.getReadPointer (0), blockSize);
-            }
-
-            return { gapRms, gapHeadRms };
-        };
-
-        const auto predOn  = runPattern (150.0f, 0.0f);
-        const auto predOff = runPattern (0.0f,   0.0f);
-        const auto offPlus = runPattern (150.0f, 100.0f);
-
-        std::printf ("  gap after predicted cut, on : %6.2f dBFS\n", predOn.first);
-        std::printf ("  gap after predicted cut, off: %6.2f dBFS\n", predOff.first);
-        std::printf ("  gap head, offset 0 / +100   : %6.2f / %6.2f dBFS\n",
-                     predOn.second, offPlus.second);
-
-        check (std::abs (inRms - predOn.first) < 0.5,
-               "prediction releases the duck before the next onset");
-        check (inRms - predOff.first > 7.0,
-               "without Tail Cut the duck bleeds into the next onset");
-        check (predOn.second - offPlus.second > 5.0,
-               "offset +100 ms delays the cut into the gap head");
     }
-
-    //==============================================================================
-    // Parameter export check.
 
     void testParameterExport (juce::AudioPluginInstance& inst)
     {
@@ -901,8 +747,8 @@ namespace
 
         const juce::StringArray expected
             { "Threshold", "Ratio", "Attack", "Release", "Detection", "Trigger",
-              "Filter On", "SC HPF", "SC LPF", "Mix", "Output", "Tail Cut",
-              "Front Cut", "Tail Offset", "Bypass",
+              "Filter On", "SC HPF", "SC LPF", "Mix", "Output",
+              "Front Cut", "Bypass",
               "Scope Grid", "Scope Amp Scale", "Scope Window", "Scope Zoom",
               "Scope Stack", "Scope Sync", "Matrix FX" };
 

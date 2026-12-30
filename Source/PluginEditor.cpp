@@ -575,9 +575,6 @@ IAMDeafAudioProcessorEditor::IAMDeafAudioProcessorEditor (IAMDeafAudioProcessor&
                   [](float v) { return juce::String (v, 1) + " ms"; }),
       knobRelease (apvts, IAMDeafAudioProcessor::releaseID, "Release", 120.0f,
                    [](float v) { return juce::String (v, 0) + " ms"; }),
-      knobTail (apvts, IAMDeafAudioProcessor::tailCutID, "Tail Cut", 0.0f,
-                [](float v) { return v < 0.5f ? juce::String ("off")
-                                              : juce::String (v, 0) + " ms"; }),
       knobFront (apvts, IAMDeafAudioProcessor::frontCutID, "Front Cut", 0.0f,
                  [](float v) { return v < 0.5f ? juce::String ("off")
                                                : juce::String (v, 0) + " ms"; }),
@@ -621,7 +618,6 @@ IAMDeafAudioProcessorEditor::IAMDeafAudioProcessorEditor (IAMDeafAudioProcessor&
     addAndMakeVisible (detectionToggle);
     addAndMakeVisible (knobAttack);
     addAndMakeVisible (knobRelease);
-    addAndMakeVisible (knobTail);
     addAndMakeVisible (knobFront);
     addAndMakeVisible (triggerToggle);
     addAndMakeVisible (filterOnBtn);
@@ -633,70 +629,6 @@ IAMDeafAudioProcessorEditor::IAMDeafAudioProcessorEditor (IAMDeafAudioProcessor&
     filterOnBtn.setButtonText ("Sidechain Filter");
     filterOnBtn.setClickingTogglesState (true);
 
-    addAndMakeVisible (btnTailBack);
-    addAndMakeVisible (btnTailFwd);
-    addAndMakeVisible (tailOffsetLabel);
-
-    // Predicted-end fine-tune: each click shifts the sample end (and thus
-    // the Tail Cut boundary) by 1 ms in steps.
-    auto nudgeOffset = [this] (int deltaMs)
-    {
-        auto* f = dynamic_cast<juce::AudioParameterFloat*>
-                  (apvts.getParameter (IAMDeafAudioProcessor::tailOffID));
-        if (f == nullptr)
-            return;
-
-        const float v = juce::jlimit (-200.0f, 200.0f, f->get () + (float) deltaMs);
-        f->beginChangeGesture ();
-        f->setValueNotifyingHost (f->convertTo0to1 (v));
-        f->endChangeGesture ();
-    };
-    // Real arrow glyphs from explicit UTF-8 bytes: the literals previously
-    // got mangled by the compiler's code page (mojibake boxes).
-    btnTailBack.setButtonText (juce::String::fromUTF8 ("\xE2\x97\x80"));  // left arrow
-    btnTailFwd.setButtonText  (juce::String::fromUTF8 ("\xE2\x96\xb6"));  // right arrow
-    btnTailBack.onClick = [nudgeOffset] { nudgeOffset (-1); };
-    btnTailFwd.onClick  = [nudgeOffset] { nudgeOffset (+1); };
-    btnTailBack.setTooltip ("Shift the predicted onset timeline 1 ms EARLIER (fine-tune the Tail Cut boundary).");
-    btnTailFwd.setTooltip  ("Shift the predicted onset timeline 1 ms LATER (fine-tune the Tail Cut boundary).");
-
-    tailOffsetLabel.setFont (juce::Font (juce::FontOptions (9.0f)));
-    tailOffsetLabel.setColour (juce::Label::textColourId, juce::Colours::grey);
-    tailOffsetLabel.setColour (juce::Label::textWhenEditingColourId, juce::Colours::white);
-    tailOffsetLabel.setColour (juce::Label::backgroundWhenEditingColourId,
-                               juce::Colour (0xFF1A1A1E));
-    tailOffsetLabel.setJustificationType (juce::Justification::centredRight);
-    tailOffsetLabel.setEditable (true);
-    tailOffsetLabel.setText ("+0 ms", juce::dontSendNotification);
-    tailOffsetLabel.setTooltip ("Predicted-timeline offset (ms): type a value and press Enter, "
-                                "or use the arrows for 1 ms steps.");
-    tailOffsetLabel.onTextChange = [this]
-    {
-        if (offsetCommitting)
-            return;
-
-        juce::String t = tailOffsetLabel.getText ();
-        t = t.substring (0, t.length () - juce::jmin (3, t.length ()));  // strip " ms"
-        t = t.trim ();
-
-        const int v = juce::jlimit (-200, 200, t.getIntValue ());
-
-        auto* f = dynamic_cast<juce::AudioParameterFloat*>
-                  (apvts.getParameter (IAMDeafAudioProcessor::tailOffID));
-        if (f == nullptr)
-            return;
-
-        offsetCommitting = true;
-        f->beginChangeGesture ();
-        f->setValueNotifyingHost (f->convertTo0to1 ((float) v));
-        f->endChangeGesture ();
-        vcLastOffset = v;
-        tailOffsetLabel.setText ((v > 0 ? "+" : "") + juce::String (v) + " ms",
-                                 juce::dontSendNotification);
-        offsetCommitting = false;
-    };
-
-    knobTail.setTooltip ("Tail Cut: duck ends X ms BEFORE the predicted sample end (measured from your loop's hit timing); falls back to the after-end cap until history exists.");
     knobFront.setTooltip ("Front Cut: max hold per engagement - ducking never stays engaged longer than this (0 = off). Re-arms when the level drops below threshold.");
 
     // ---- Right side ----
@@ -935,14 +867,6 @@ void IAMDeafAudioProcessorEditor::updateViewControls()
 
     const bool scActive = audioProcessor.isSidechainActive();
 
-    // Offset readout only on change.
-    const int offNow = (int) std::lround (getParamValue (IAMDeafAudioProcessor::tailOffID));
-    if (offNow != vcLastOffset && !tailOffsetLabel.hasKeyboardFocus (false))
-    {
-        vcLastOffset = offNow;
-        tailOffsetLabel.setText ((offNow > 0 ? "+" : "") + juce::String (offNow) + " ms",
-                                 juce::dontSendNotification);
-    }
 
     // Status text only on change (avoids per-tick allocations).
     const int state = (multi ? 1 : 0) | (filterOn ? 2 : 0) | (scActive ? 4 : 0);
@@ -970,15 +894,9 @@ void IAMDeafAudioProcessorEditor::resized()
     // in the old Tail Cut slot (from-start max-hold behavior); Tail Cut is
     // the predicted right-to-left cut. Row shrunk to 76 px to make room for
     // the offset-arrow strip below the Tail Cut column.
-    knobAttack.setBounds  (20,  176, 52, 76);
-    knobRelease.setBounds (76,  176, 52, 76);
-    knobFront.setBounds   (132, 176, 52, 76);
-    knobTail.setBounds    (188, 176, 52, 76);
-
-    // Predicted-timeline fine-tune strip: writable offset + 1 ms arrows.
-    tailOffsetLabel.setBounds (120, 252, 62, 18);
-    btnTailBack.setBounds     (186, 252, 26, 18);
-    btnTailFwd.setBounds      (214, 252, 26, 18);
+    knobAttack.setBounds  (20,  176, 70, 88);
+    knobRelease.setBounds (95,  176, 70, 88);
+    knobFront.setBounds   (170, 176, 70, 88);
 
     triggerToggle.setBounds (20, 272, 220, 26);
 
@@ -1413,36 +1331,6 @@ void IAMDeafAudioProcessorEditor::drawScope (juce::Graphics& g, juce::Rectangle<
             g.drawHorizontalLine ((int) r.getCentreY(), r.getX(), r.getRight());
         }
 
-        // ---- Cut shading (paused preview): where Front / Tail Cut acts ----
-        // Orange = front cut (max hold from sample start), purple = tail cut
-        // (silent-tail cap / safety release). Acting spans are stronger than
-        // counting spans, so the cut window is visible at a glance.
-        if (paused && previewValid && !previewCutFlags.empty ())
-        {
-            const double spcC = nSamples / (double) W;
-
-            for (int c = 0; c < W; ++c)
-            {
-                const double p = pausedStart + ((double) c + 0.5) * spcC;
-                const int64_t i = (int64_t) std::floor (p);
-                if (i < frozenValidFrom || i >= frozenValidFrom + (int64_t) frozenLen)
-                    continue;
-
-                const uint8_t f = previewCutFlags[(size_t) (i - frozenValidFrom)];
-                if (f == 0)
-                    continue;
-
-                const bool  front  = (f & 0x05) != 0;      // acting | counting
-                const float alpha  = (f & 0x03) ? 0.16f : 0.07f;
-
-                g.setColour ((front ? juce::Colour (0xFFFB8C00)
-                                    : juce::Colour (0xFFAB47BC))
-                             .withAlpha (alpha));
-                g.fillRect ((float) (area.getX() + c), (float) r.getY (),
-                            1.0f, (float) r.getHeight ());
-            }
-        }
-
         // ---- Cancellation glow (summed traces) ----
         // Subtle blue band wherever L and R cancel each other out (e.g. kick
         // vs. sub/bass out of phase): the mono sum collapses while the
@@ -1573,29 +1461,7 @@ void IAMDeafAudioProcessorEditor::drawScope (juce::Graphics& g, juce::Rectangle<
             }
         }
 
-        // ---- Tail-cut chip ("TC"), top-right corner ----
-        // Bright while a cut fires; dim while a Tail Cut budget is counting
-        // down from the sample end (makes the anchor moment visible).
-        const bool tcFire = audioProcessor.isTailCutIndicating ();
-        const bool tcArm  = !tcFire && audioProcessor.isTailCutArmed ();
-
-        if (tcFire || tcArm)
-        {
-            const float cw = 34.0f, chh = 15.0f;
-            const float cx = r.getRight() - cw - 6.0f;
-            const float cy = r.getY() + 6.0f;
-            const juce::Colour tcCol = juce::Colour (0xFFCE93D8)
-                                     .withAlpha (tcFire ? 0.9f : 0.40f);
-
-            g.setColour (juce::Colour (0xFF0A0A0C).withAlpha (0.80f));
-            g.fillRoundedRectangle (cx, cy, cw, chh, 4.0f);
-            g.setColour (tcCol);
-            g.drawRoundedRectangle (cx, cy, cw, chh, 4.0f, 1.0f);
-            g.setFont (juce::Font (juce::FontOptions (9.0f, juce::Font::bold)));
-            g.drawText ("TC", (int) cx, (int) cy + 1, (int) cw, (int) chh - 2,
-                        juce::Justification::centred);
-        }
-
+        // ---- Front-cut chip ("FC"), top-right corner ----        // Lights up ~400 ms after a Front Cut force-release.        if (audioProcessor.isCutFlashActive ())        {            const float cw = 34.0f, chh = 15.0f;            const float cx = r.getRight() - cw - 6.0f;            const float cy = r.getY() + 6.0f;            g.setColour (juce::Colour (0xFF0A0A0C).withAlpha (0.80f));            g.fillRoundedRectangle (cx, cy, cw, chh, 4.0f);            g.setColour (juce::Colour (0xFFCE93D8).withAlpha (0.9f));            g.drawRoundedRectangle (cx, cy, cw, chh, 4.0f, 1.0f);            g.setFont (juce::Font (juce::FontOptions (9.0f, juce::Font::bold)));            g.drawText ("FC", (int) cx, (int) cy + 1, (int) cw, (int) chh - 2,                        juce::Justification::centred);        }
         // ---- GR preview overlay (paused + previewed): the offline gain
         // envelope as a thin green line, -60 dB at the bottom of the scale ----
         if (paused && previewValid && !stack && frozenLen > 0)
@@ -2030,7 +1896,7 @@ void IAMDeafAudioProcessorEditor::runPreview()
     const double sr = audioProcessor.getSampleRate();
 
     // Re-render only when a relevant setting changed.
-    std::array<float, 16> now{};
+    std::array<float, 14> now{};
     now[0]  = getParamValue (IAMDeafAudioProcessor::thresholdID);
     now[1]  = getParamValue (IAMDeafAudioProcessor::ratioID);
     now[2]  = getParamValue (IAMDeafAudioProcessor::attackID);
@@ -2044,9 +1910,7 @@ void IAMDeafAudioProcessorEditor::runPreview()
     now[10] = getParamValue (IAMDeafAudioProcessor::outputID);
     now[11] = getParamValue (IAMDeafAudioProcessor::bypassID);
     now[12] = audioProcessor.isSidechainActive() ? 1.0f : 0.0f;
-    now[13] = getParamValue (IAMDeafAudioProcessor::tailCutID);
-    now[14] = getParamValue (IAMDeafAudioProcessor::frontCutID);
-    now[15] = getParamValue (IAMDeafAudioProcessor::tailOffID);
+    now[13] = getParamValue (IAMDeafAudioProcessor::frontCutID);
 
     if (previewCacheValid && previewSrCache == sr
         && std::equal (now.begin(), now.end(), previewParamCache.begin()))
@@ -2057,7 +1921,6 @@ void IAMDeafAudioProcessorEditor::runPreview()
     previewTrigL.assign ((size_t) frozenLen, 0.0f);
     previewTrigR.assign ((size_t) frozenLen, 0.0f);
     previewGainDb.assign ((size_t) frozenLen, 0.0f);
-    previewCutFlags.assign ((size_t) frozenLen, 0);
 
     // Frozen planes are contiguous: dryL, dryR, outL, outR, scL, scR.
     const float* dryL = frozenBuf.data();
@@ -2084,14 +1947,12 @@ void IAMDeafAudioProcessorEditor::runPreview()
     eng.outputDb        = now[10];
     eng.bypass          = now[11] >= 0.5f;
     eng.scAvailable     = now[12] >= 0.5f;
-    eng.tailCutMs       = now[13];
-    eng.frontCutMs      = now[14];
-    eng.tailOffsetMs    = now[15];
+    eng.frontCutMs      = now[13];
 
     eng.processSpan (dryL, dryR, scL, scR, frozenLen,
                      previewOutL.data(), previewOutR.data(),
                      previewTrigL.data(), previewTrigR.data(),
-                     previewGainDb.data(), previewCutFlags.data());
+                     previewGainDb.data());
 
     previewParamCache = now;
     previewSrCache = sr;

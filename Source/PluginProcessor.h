@@ -54,9 +54,7 @@ public:
     static constexpr auto lpfID       = "lpf";
     static constexpr auto mixID       = "mix";
     static constexpr auto outputID    = "output";
-    static constexpr auto tailCutID   = "tailCut";     // silent-tail cap from trigger END (0 = off)
     static constexpr auto frontCutID  = "frontCut";    // max hold per engagement (0 = off)
-    static constexpr auto tailOffID   = "tailOffset";  // predicted-end fine-tune offset (ms)
     static constexpr auto bypassID    = "bypass";
     // Scope view state (persisted with the plugin state)
     static constexpr auto viewID      = "scopeView";   // 0 = Single, 1 = Multi
@@ -114,14 +112,8 @@ public:
     float getGainReductionDb() const { return grDb.load(); }
     bool isSidechainActive() const { return scActive.load(); }
 
-    // True while the tail-cut flash window is open (scope "TC" chip).
-    bool isTailCutIndicating() const { return monoSamples.load() < tailCutFlashUntil.load(); }
-
-    // True while a Tail Cut budget is counting (trigger silent, waiting out
-    // the knob value) - the scope shows a dim "TC" chip so the anchor moment
-    // is visible in the DAW.
-    std::atomic<bool> tailCutArmed { false };
-    bool isTailCutArmed() const { return tailCutArmed.load(); }
+    // True while the front-cut flash window is open (scope "FC" chip).
+    bool isCutFlashActive() const { return monoSamples.load() < tailCutFlashUntil.load(); }
 
     // Maps a ratio parameter value (0..1000) to a real ratio (1 .. inf).
     static float ratioFromParam (float v);

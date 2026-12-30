@@ -47,7 +47,7 @@ cmake --build build --config Release --target TestHost
 ```
 
 It prints one line per check and exits `0` when everything passes
-(`53 / 53 checks passed`). Coverage:
+(`42 / 42 checks passed`). Coverage:
 
 | Test | Verifies |
 |------|----------|
@@ -59,7 +59,7 @@ It prints one line per check and exits `0` when everything passes
 | D | Output trim applies exactly |
 | E | SC HPF shapes the detector (filtered trigger ducks far less) |
 | F | the offline `DuckingEngine` (used by the paused preview) reproduces the real-time DSP sample-exact |
-| G | Front Cut: max hold per engagement; Tail Cut: silent-tail cap + onset safety release; cut flags for preview shading |
+| G | Front Cut: max hold per engagement (sustained + one-shot) |
 
 Notes for test writers: the bus layout can only be changed while the plug-in is
 inactive (call `releaseResources()` before `setBusesLayout`, as real hosts do), and
