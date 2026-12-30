@@ -1,6 +1,23 @@
 cmake_minimum_required(VERSION 3.22)
 
-project(IAMDeaf VERSION 1.0.0)
+# The version is written into the plug-in binary (VST3 class info and the
+# Windows version resource); keep it in step with installer/InnoSetup.iss.
+project(IAMDeaf VERSION 2.13.0)
+
+# Link the MSVC runtime statically, so the plug-in loads on machines without
+# the Visual C++ redistributable. This initialises MSVC_RUNTIME_LIBRARY on
+# every target created below and is ignored by non-MSVC compilers. A value
+# passed with -DCMAKE_MSVC_RUNTIME_LIBRARY=... on the command line is kept.
+if(NOT DEFINED CMAKE_MSVC_RUNTIME_LIBRARY)
+    set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+endif()
+
+if(NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/JUCE/CMakeLists.txt")
+    message(FATAL_ERROR
+        "JUCE was not found in ${CMAKE_CURRENT_SOURCE_DIR}/JUCE.\n"
+        "JUCE is not vendored; clone version 9.0.7 into the repository root:\n"
+        "  git clone --branch 9.0.7 --depth 1 https://github.com/juce-framework/JUCE.git JUCE")
+endif()
 
 add_subdirectory(JUCE)
 
@@ -9,6 +26,7 @@ juce_add_plugin(IAMDeaf
     PLUGIN_MANUFACTURER_CODE  StdP
     PLUGIN_CODE               IAdf
     FORMATS                   VST3
+    VST3_CATEGORIES           Fx Dynamics
     PRODUCT_NAME              "I Am Deaf")
 
 target_sources(IAMDeaf
@@ -60,3 +78,13 @@ target_link_libraries(TestHost
         juce::juce_recommended_config_flags
         juce::juce_recommended_lto_flags
         juce::juce_recommended_warning_flags)
+
+# The host loads the plug-in binary at run time, so building TestHost has to
+# (re)build the VST3 first; otherwise the checks can run against a stale bundle.
+add_dependencies(TestHost IAMDeaf_VST3)
+
+# `ctest` runs the host against the bundle of the configuration under test.
+enable_testing()
+
+add_test(NAME TestHost
+    COMMAND TestHost "$<GENEX_EVAL:$<TARGET_PROPERTY:IAMDeaf_VST3,JUCE_PLUGIN_ARTEFACT_FILE>>")

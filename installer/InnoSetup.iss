@@ -3,20 +3,30 @@
 ;
 ; Builds the shareable Windows installer (setup.exe) for the "I Am Deaf"
 ; VST3 plugin. The dist folder must contain the built "I Am Deaf.vst3"
-; bundle and vc_redist.x64.exe; the runtime is only extracted and run on
-; machines that lack the Visual C++ runtime.
+; bundle. From version 2.13 the plugin links the Visual C++ runtime
+; statically (see CMakeLists.txt), so no redistributable is packaged or
+; installed; a bundle built from an earlier version still needs it and must
+; not be packaged with this script.
 ;
-; Compile (Inno Setup 6, from the repo root):
+; Compile (Inno Setup 6.3 or later, from the repo root):
 ;
-;   ISCC /DMyDist="<absolute path to dist\I Am Deaf v2.12>" installer\InnoSetup.iss
+;   ISCC /DMyDist="<absolute path to dist\I Am Deaf v2.13>" installer\InnoSetup.iss
 ;
-; Without /DMyDist the default (relative) path below is used.
+; Without /DMyDist the default (relative) path below is used; it follows
+; MyAppVersion, which /DMyAppVersion=<x.y> overrides in the same way.
 ; ===========================================================================
 
 #define MyAppName      "I Am Deaf"
-#define MyAppVersion   "2.12"
 #define MyAppPublisher "Cannabit"
-#define MyDist         "..\dist\I Am Deaf v2.12"
+
+; Defaults: a value passed with /D on the ISCC command line is kept.
+#ifndef MyAppVersion
+#define MyAppVersion   "2.13"
+#endif
+
+#ifndef MyDist
+#define MyDist         "..\dist\I Am Deaf v" + MyAppVersion
+#endif
 
 [Setup]
 ; Stable AppId across versions, so future installers upgrade in place
@@ -49,20 +59,7 @@ WizardStyle=modern
 
 [Files]
 ; The VST3 bundle: contents go straight into {app} (the bundle folder).
+; ignoreversion: these files are private to the plugin, so an upgrade always
+; replaces them instead of comparing version resources with the installed copy.
 Source: "{#MyDist}\I Am Deaf.vst3\*"; DestDir: "{app}"; \
-    Flags: recursesubdirs createallsubdirs
-
-; Visual C++ runtime: only packed and extracted when the machine needs it.
-Source: "{#MyDist}\vc_redist.x64.exe"; DestDir: "{tmp}"; \
-    Flags: deleteafterinstall; Check: NeedsVCRedist
-
-[Run]
-Filename: "{tmp}\vc_redist.x64.exe"; Parameters: "/install /quiet /norestart"; \
-    Check: NeedsVCRedist; StatusMsg: "Installing the Microsoft Visual C++ runtime..."; \
-    Flags: waituntilterminated
-
-[Code]
-function NeedsVCRedist: Boolean;
-begin
-  Result := not FileExists(ExpandConstant('{sys}') + '\vcruntime140.dll');
-end;
+    Flags: ignoreversion recursesubdirs createallsubdirs
