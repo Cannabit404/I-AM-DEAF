@@ -38,3 +38,6 @@ Desktop.ini
 
 # Local plugin version backups
 backups/
+
+# Shareable install packages (built artifacts, not source)
+dist/

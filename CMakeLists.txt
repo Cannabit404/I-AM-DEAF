@@ -5,7 +5,7 @@ project(IAMDeaf VERSION 1.0.0)
 add_subdirectory(JUCE)
 
 juce_add_plugin(IAMDeaf
-    COMPANY_NAME              "Standardprojekt"
+    COMPANY_NAME              "Cannabit"
     PLUGIN_MANUFACTURER_CODE  StdP
     PLUGIN_CODE               IAdf
     FORMATS                   VST3
