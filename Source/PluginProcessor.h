@@ -2,6 +2,7 @@
 
 #include <juce_audio_processors/juce_audio_processors.h>
 #include "DuckingEngine.h"
+#include "LoudnessMeter.h"
 #include <atomic>
 #include <vector>
 
@@ -56,6 +57,7 @@ public:
     static constexpr auto outputID    = "output";
     static constexpr auto frontCutID  = "frontCut";    // max hold per engagement (0 = off)
     static constexpr auto bypassID    = "bypass";
+    static constexpr auto polarityID  = "polarity";    // Ø invert (null-test aid)
     // Scope view state (persisted with the plugin state)
     static constexpr auto viewID      = "scopeView";   // 0 = Single, 1 = Multi
     static constexpr auto sourceID    = "scopeSource"; // 0 = Main, 1 = Sidechain (Single view)
@@ -102,12 +104,15 @@ public:
     // Scope-sync events, published by the audio thread. The seq counters
     // change whenever a new event is published; the positions are absolute
     // samples (-1 while none has been seen). Trigger = transient on the
-    // detection source (sidechain bus, or main input in internal mode);
-    // onset = level rise on the main input, used for the latency readout.
+    // detection source (sidechain bus, or main input in internal mode).
     int64_t getScopeTriggerSeq() const { return scopeTriggerSeq.load(); }
     int64_t getScopeTriggerPos() const { return scopeTriggerPos.load(); }
-    int64_t getScopeOnsetSeq() const   { return scopeOnsetSeq.load(); }
-    int64_t getScopeOnsetPos() const   { return scopeOnsetPos.load(); }
+
+    // Loudness meter (ITU-R BS.1770 K-weighted): momentary 400 ms LUFS,
+    // short-term 3 s LUFS and a decaying peak dBFS, for the on-panel readout.
+    double getMeterMomentaryLufs() const { return meterMomentaryLufs.load(); }
+    double getMeterShortTermLufs() const { return meterShortTermLufs.load(); }
+    double getMeterPeakDb() const { return meterPeakDb.load(); }
 
     float getGainReductionDb() const { return grDb.load(); }
     bool isSidechainActive() const { return scActive.load(); }
@@ -137,24 +142,28 @@ private:
     std::atomic<double> scopeBeatOffset { 0.0 };
     std::atomic<bool> scopeBeatOffsetValid { false };
 
-    // Transient / onset detectors for the scope sync (audio thread only).
+    // Transient detector for the scope sync (audio thread only).
     // Fast level (tau ~1 ms) vs slow level (tau ~150 ms); a transient fires
     // when the fast level jumps well above the slow one, with re-arm
     // hysteresis so ringing cannot re-trigger.
     float scFastLevel = 0.0f, scSlowLevel = 0.0f;
-    float mainFastLevel = 0.0f, mainSlowLevel = 0.0f;
     int64_t lastTriggerAbs = -1;
-    int64_t lastOnsetAbs = -1;
     std::atomic<int64_t> scopeTriggerPos { -1 };
     std::atomic<int64_t> scopeTriggerSeq { 0 };
-    std::atomic<int64_t> scopeOnsetPos { -1 };
-    std::atomic<int64_t> scopeOnsetSeq { 0 };
+
+    // Loudness meter state (audio thread only): the shared BS.1770 K-weighted
+    // DSP lives in LoudnessMeter.h (unit-tested by the TestHost). The editor
+    // reads the published atomics.
+    LoudnessMeter meter;
+    std::atomic<double> meterMomentaryLufs { -70.0 };
+    std::atomic<double> meterShortTermLufs { -70.0 };
+    std::atomic<double> meterPeakDb { -70.0 };
 
     std::atomic<float> grDb { 0.0f };
     std::atomic<bool> scActive { false };
 
-    // Tail-cut flash diagnostic: monotonic sample position + flash deadline,
-    // so the scope can light a "TC" chip for ~400 ms after each force release.
+    // Front-cut flash diagnostic: monotonic sample position + flash deadline,
+    // so the scope can light an "FC" chip for ~400 ms after each force release.
     std::atomic<int64_t> monoSamples { 0 };
     std::atomic<int64_t> tailCutFlashUntil { 0 };
     std::atomic<uint64_t> lastSeenForceCount { 0 };

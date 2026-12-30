@@ -12,8 +12,10 @@ external **sidechain bus** (e.g. a voice or podcast track ducking your music) or
 - Peak or RMS detection
 - Sidechain HPF / LPF (one-pole each, only applied to the sidechain path)
 - Mix (0–100 % ducking amount) and Output trim (±24 dB)
-- Bypass (exposed as the canonical VST3 host bypass)
-- Oscilloscope editor with main/sidechain traces and a gain-reduction meter
+- Front Cut: max hold per engagement (the duck never stays engaged longer than the knob)
+- Bypass (exposed as the canonical VST3 host bypass) and Polarity (Ø) invert as a null-test aid
+- Oscilloscope editor with main/sidechain traces, a gain-reduction meter and a
+  BS.1770 K-weighted loudness meter (momentary / short-term LUFS + peak dBFS)
 
 ## Build
 
@@ -47,7 +49,7 @@ cmake --build build --config Release --target TestHost
 ```
 
 It prints one line per check and exits `0` when everything passes
-(`42 / 42 checks passed`). Coverage:
+(`50 / 50 checks passed`). Coverage:
 
 | Test | Verifies |
 |------|----------|
@@ -60,6 +62,8 @@ It prints one line per check and exits `0` when everything passes
 | E | SC HPF shapes the detector (filtered trigger ducks far less) |
 | F | the offline `DuckingEngine` (used by the paused preview) reproduces the real-time DSP sample-exact |
 | G | Front Cut: max hold per engagement (sustained + one-shot) |
+| H | null paths (Mix 0 / silent sidechain are bit-exact) + polarity invert |
+| I | loudness meter: BS.1770 K-weighted LUFS floor, level, linearity (−6.02 dB) + peak |
 
 Notes for test writers: the bus layout can only be changed while the plug-in is
 inactive (call `releaseResources()` before `setBusesLayout`, as real hosts do), and

@@ -56,6 +56,8 @@ IAMDeafAudioProcessor::IAMDeafAudioProcessor()
                      juce::NormalisableRange<float> (-24.0f, 24.0f, 0.1f), 0.0f),
                  std::make_unique<juce::AudioParameterBool> (
                      juce::ParameterID { bypassID, 1 }, "Bypass", false),
+                 std::make_unique<juce::AudioParameterBool> (
+                     juce::ParameterID { polarityID, 1 }, "Polarity", false),
                   std::make_unique<juce::AudioParameterFloat> (
                       juce::ParameterID { frontCutID, 1 }, "Front Cut",
                       juce::NormalisableRange<float> (0.0f, 500.0f, 1.0f, 0.3f), 0.0f),
@@ -125,11 +127,20 @@ void IAMDeafAudioProcessor::prepareToPlay (double newSampleRate, int)
     duckEngine.sampleRate = newSampleRate;
     grDb.store (0.0f);
 
+    // Feed-forward gain smoothing: no delay buffer, no lookahead - the output
+    // is sample-locked to the input. Declare it explicitly so hosts (VST3 PDC)
+    // receive a deliberate zero instead of the default by accident.
+    setLatencySamples (0);
+
+    meter.prepare (newSampleRate);
+    meterMomentaryLufs.store (-70.0);
+    meterShortTermLufs.store (-70.0);
+    meterPeakDb.store (-70.0);
+
     // Scope-sync detectors start from silence.
-    scFastLevel = scSlowLevel = mainFastLevel = mainSlowLevel = 0.0f;
-    lastTriggerAbs = lastOnsetAbs = -1;
+    scFastLevel = scSlowLevel = 0.0f;
+    lastTriggerAbs = -1;
     scopeTriggerPos.store (-1);
-    scopeOnsetPos.store (-1);
 
     // (Re)allocate the scope rings for the new sample rate. Audio is stopped
     // here, but the editor may still read - take the lock.
@@ -319,6 +330,20 @@ void IAMDeafAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce
     }
     monoSamples.fetch_add (numSamples);
 
+    // Polarity invert: null-test aid - flip the final output so a duplicated,
+    // polarity-inverted track sums to silence against the dry signal.
+    if (*apvts.getRawParameterValue (polarityID) > 0.5f)
+    {
+        float* oL = mainOut.getWritePointer (0);
+        float* oR = mainOut.getWritePointer (1);
+
+        for (int i = 0; i < numSamples; ++i)
+        {
+            oL[i] = -oL[i];
+            oR[i] = -oR[i];
+        }
+    }
+
     // ---------------------------------------------------------------------
     // Oscilloscope capture, six planes: dry main input, processed output and
     // the raw sidechain bus. Dry + SC let the editor re-render the frozen
@@ -348,15 +373,13 @@ void IAMDeafAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce
     }
 
     // ---------------------------------------------------------------------
-    // Scope-sync detectors: transients on the detection source (sidechain
-    // bus, or the main input in internal mode) and level onsets on the main
-    // input. The editor pairs them for the SC Sync lock and the latency
-    // readout. Purely visual - never touches the audio path.
+    // Scope-sync detector: transients on the detection source (sidechain
+    // bus, or the main input in internal mode). Purely visual - never
+    // touches the audio path.
     {
         const float coefFast = 1.0f - std::exp (-1.0f / (float) (0.001 * sampleRate));
         const float coefSlow = 1.0f - std::exp (-1.0f / (float) (0.150 * sampleRate));
         const int64_t rearmTrig = (int64_t) (0.04 * sampleRate);
-        const int64_t rearmOns  = (int64_t) (0.02 * sampleRate);
 
         const float* mainLp = mainIn.getReadPointer (0);
         const float* mainRp = mainIn.getReadPointer (1);
@@ -368,33 +391,38 @@ void IAMDeafAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce
         {
             const int64_t abs = blockStartAbs + i;
 
-            if (syncL != nullptr)
+            if (syncL == nullptr)
+                continue;
+
+            const float x = std::max (std::abs (syncL[i]), std::abs (syncR[i]));
+            scFastLevel += (x - scFastLevel) * coefFast;
+            scSlowLevel += (x - scSlowLevel) * coefSlow;
+
+            if (x > scSlowLevel * 4.0f + 0.002f && x > 0.02f
+                && abs - lastTriggerAbs > rearmTrig)
             {
-                const float x = std::max (std::abs (syncL[i]), std::abs (syncR[i]));
-                scFastLevel += (x - scFastLevel) * coefFast;
-                scSlowLevel += (x - scSlowLevel) * coefSlow;
-
-                if (x > scSlowLevel * 4.0f + 0.002f && x > 0.02f
-                    && abs - lastTriggerAbs > rearmTrig)
-                {
-                    scopeTriggerPos.store (abs);
-                    scopeTriggerSeq.fetch_add (1, std::memory_order_release);
-                    lastTriggerAbs = abs;
-                }
-            }
-
-            const float xm = std::max (std::abs (mainLp[i]), std::abs (mainRp[i]));
-            mainFastLevel += (xm - mainFastLevel) * coefFast;
-            mainSlowLevel += (xm - mainSlowLevel) * coefSlow;
-
-            if (xm > mainSlowLevel * 2.5f + 0.002f && xm > 0.02f
-                && abs - lastOnsetAbs > rearmOns)
-            {
-                scopeOnsetPos.store (abs);
-                scopeOnsetSeq.fetch_add (1, std::memory_order_release);
-                lastOnsetAbs = abs;
+                scopeTriggerPos.store (abs);
+                scopeTriggerSeq.fetch_add (1, std::memory_order_release);
+                lastTriggerAbs = abs;
             }
         }
+    }
+
+    // ---------------------------------------------------------------------
+    // Loudness metering on the final output (post mix / trim / polarity).
+    {
+        const float* mL = mainOut.getReadPointer (0);
+        const float* mR = mainOut.getReadPointer (1);
+
+        for (int i = 0; i < numSamples; ++i)
+            meter.feed ((double) mL[i], (double) mR[i]);
+
+        // Peak hold with ~1.5 s exponential decay.
+        const double hold = meter.decayPeak (std::exp (-numSamples / (1.5 * sampleRate)));
+
+        meterMomentaryLufs.store (meter.lufsOf (meter.momSum, meter.momCount));
+        meterShortTermLufs.store  (meter.lufsOf (meter.stSum,  meter.stCount));
+        meterPeakDb.store (hold > 1e-9 ? 20.0 * std::log10 (hold) : -70.0);
     }
 }
 

@@ -87,6 +87,7 @@ private:
     void drawScopeGrid (juce::Graphics& g, const juce::Rectangle<int> area,
                         double startAbs, double nSamples) const;
     void drawGainMeter (juce::Graphics& g, juce::Rectangle<int> area);
+    void drawLoudnessMeter (juce::Graphics& g, juce::Rectangle<int> area);
 
     float getParamValue (const juce::String& paramID) const;
     int windowPresetIndex() const;
@@ -134,15 +135,7 @@ private:
     // SC Sync event bookkeeping (fed by the processor's detectors).
     int64_t prevHeadSeen = 0;
     int64_t lastSyncTriggerSeq = -1;
-    int64_t lastSyncOnsetSeq = -1;
     int64_t scTriggerAbs = -1;        // newest transient (keeps the sync lock)
-    int64_t latencyTriggerAbs = -1;   // newest transient awaiting onset pairing
-    std::vector<int64_t> pendingLatency; // recent SC->onset deltas in samples
-    double latencyMs = 0.0;           // rolling median (live)
-    bool latencyValid = false;
-    int measureMode = 0;              // 0 = off, 1 = collecting, 2 = frozen result
-    double latencyFrozenMs = 0.0;     // median held by the Measure button
-    bool alignOn = false;             // display-only: shift main trace by latency
     double latchedBpm = 0.0;          // last tempo ever reported by the host
 
     // Editor-side mirror of the processor's scope ring (six planes:
@@ -231,17 +224,17 @@ private:
     SegToggle viewToggle, sourceToggle, detectionToggle, triggerToggle;
     SegToggle gridToggle, ampScaleToggle;
 
-    juce::TextButton splitBtn, bypassBtn, filterOnBtn;
+    juce::TextButton splitBtn, bypassBtn, polarityBtn, filterOnBtn;
     juce::TextButton trMainSumBtn, trSideSumBtn;
     juce::TextButton trMainLBtn, trMainRBtn, trSideLBtn, trSideRBtn;
-    juce::TextButton presetsBtn, pauseBtn, stackBtn, syncBtn, measureBtn, alignBtn, matrixBtn;
+    juce::TextButton presetsBtn, pauseBtn, stackBtn, syncBtn, matrixBtn;
     juce::ComboBox windowCombo;
     juce::ComboBox tracePresetCombo;
     juce::Label scStatusLabel;
 
     // Bindings for the boolean ToggleButton parameters (must outlive the editor).
     std::unique_ptr<juce::AudioProcessorValueTreeState::ButtonAttachment>
-        splitAtt, bypassAtt, filterOnAtt,
+        splitAtt, bypassAtt, polarityAtt, filterOnAtt,
         trMainSumAtt, trSideSumAtt, trMainLAtt, trMainRAtt, trSideLAtt, trSideRAtt,
         stackAtt, syncAtt, matrixAtt;
 

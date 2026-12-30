@@ -12,6 +12,8 @@
       Test E  SC HPF/LPF filtering shapes the sidechain detector
       Test F  offline DuckingEngine reproduces the real-time DSP exactly
       Test G  Front Cut: max hold per engagement
+      Test H  null paths (Mix 0 / silent sidechain) + polarity invert
+      Test I  loudness meter (BS.1770 K-weighted LUFS + peak)
 
     Run:  TestHost.exe [path\to\I Am Deaf.vst3]
 */
@@ -20,8 +22,10 @@
 #include <juce_audio_processors_headless/juce_audio_processors_headless.h>
 
 #include "../Source/DuckingEngine.h"
+#include "../Source/LoudnessMeter.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <vector>
@@ -150,7 +154,7 @@ namespace
         else if (name == "Mix")        normalised = mixRange.convertTo0to1 (actualValue);
         else if (name == "Output")     normalised = outputRange.convertTo0to1 (actualValue);
         else if (name == "Front Cut")  normalised = frontCutRange.convertTo0to1 (actualValue);
-        else if (name == "Filter On" || name == "Bypass")
+        else if (name == "Filter On" || name == "Bypass" || name == "Polarity")
             normalised = actualValue > 0.5f ? 1.0f : 0.0f;
         else
             jassertfalse; // unknown parameter
@@ -734,6 +738,175 @@ namespace
                "slow release keeps the duck alive after the trigger ended");
     }
 
+    //==============================================================================
+    // Test H: null paths + polarity invert.
+    //
+    // Case 1 - active duck, Mix = 0: the gain computer's output is scaled by
+    //   zero, so the dry path must survive bit-exactly (null-test transparency).
+    // Case 2 - silent sidechain, Mix = 100: the duck never engages, unity gain
+    //   must pass the dry signal through bit-exactly.
+    // Case 3 - Polarity on vs off: the inverted output must be the exact
+    //   negation of the non-inverted one.
+
+    void testNullAndPolarity (juce::AudioPluginInstance& inst)
+    {
+        section ("Test H: null paths + polarity invert");
+
+        constexpr int numBlocks = 3;
+
+        // Runs numBlocks blocks: sine on main, the given sidechain peak.
+        // Returns the max |out - in| residual (0 = bit-exact null) and
+        // optionally captures the output samples for comparison.
+        auto runCase = [&] (float mixPct, float scPeak, bool polarity,
+                            std::vector<float>* capture) -> double
+        {
+            inst.releaseResources();
+            inst.prepareToPlay (testSampleRate, blockSize);
+
+            setParam (inst, "Trigger",   0.0f);    // Sidechain
+            setParam (inst, "Threshold", -24.0f);
+            setParam (inst, "Ratio",     200.0f);
+            setParam (inst, "Detection", 1.0f);    // RMS
+            setParam (inst, "Filter On", 0.0f);
+            setParam (inst, "Attack",    3.0f);
+            setParam (inst, "Release",   120.0f);
+            setParam (inst, "Mix",       mixPct);
+            setParam (inst, "Output",    0.0f);
+            setParam (inst, "Front Cut", 0.0f);
+            setParam (inst, "Bypass",    0.0f);
+            setParam (inst, "Polarity",  polarity ? 1.0f : 0.0f);
+
+            juce::MidiBuffer midi;
+            juce::AudioBuffer<float> buf (4, blockSize);
+            double maxResidual = 0.0;
+
+            for (int b = 0; b < numBlocks; ++b)
+            {
+                buf.clear();
+                fillSine (buf, { 0, 1 }, 0.0316f, 440.0);       // quiet main
+                if (scPeak > 0.0f)
+                    fillSine (buf, { 2, 3 }, scPeak, 440.0);    // trigger
+
+                const float* inL = buf.getReadPointer (0);
+                const float* inR = buf.getReadPointer (1);
+                std::vector<float> copyL (inL, inL + blockSize);
+                std::vector<float> copyR (inR, inR + blockSize);
+
+                inst.processBlock (buf, midi);
+
+                const float* outL = buf.getReadPointer (0);
+                const float* outR = buf.getReadPointer (1);
+
+                for (int i = 0; i < blockSize; ++i)
+                {
+                    maxResidual = std::max (maxResidual,
+                                            (double) std::abs (outL[i] - copyL[(size_t) i]));
+                    maxResidual = std::max (maxResidual,
+                                            (double) std::abs (outR[i] - copyR[(size_t) i]));
+
+                    if (capture != nullptr)
+                    {
+                        capture->push_back (outL[i]);
+                        capture->push_back (outR[i]);
+                    }
+                }
+            }
+
+            return maxResidual;
+        };
+
+        // ---- Case 1: active duck, Mix = 0 -> dry path must be bit-exact ----
+        const double resMix0 = runCase (0.0f, 0.5f, false, nullptr);
+        std::printf ("  Mix 0%%, duck active, max residual : %.3e\n", resMix0);
+        check (resMix0 < 1e-9, "Mix 0% passes the dry signal bit-exactly (null)");
+
+        // ---- Case 2: silent sidechain, Mix = 100 -> unity gain, bit-exact ----
+        const double resUnity = runCase (100.0f, 0.0f, false, nullptr);
+        std::printf ("  silent SC, Mix 100%%, max residual : %.3e\n", resUnity);
+        check (resUnity < 1e-9, "silent sidechain passes unity gain bit-exactly (null)");
+
+        // ---- Case 3: polarity on vs off -> exact negation ----
+        std::vector<float> capOff, capOn;
+        runCase (100.0f, 0.0f, false, &capOff);
+        runCase (100.0f, 0.0f, true,  &capOn);
+
+        bool inverted = ! capOff.empty () && capOff.size () == capOn.size ();
+        for (size_t i = 0; inverted && i < capOff.size (); ++i)
+            inverted = capOn[i] == -capOff[i];
+
+        std::printf ("  polarity on == -off               : %s\n",
+                     inverted ? "yes" : "no");
+        check (inverted, "Polarity inverts the output exactly (null-test aid)");
+    }
+
+    //==============================================================================
+    // Test I: loudness meter (ITU-R BS.1770 K-weighting).
+    //
+    // Unit test on the shared LoudnessMeter DSP (the processor feeds it the
+    // final output on the audio thread). Checks: silence reads the floor, a
+    // 0 dBFS 1 kHz sine reads a sane momentary LUFS, halving the amplitude
+    // drops the reading by exactly 20*log10(2) = 6.02 dB (K-weighting is
+    // linear, so the level difference carries through), and the peak hold
+    // matches the sine's true peak.
+
+    void testLoudnessMeter ()
+    {
+        section ("Test I: loudness meter (BS.1770 K-weighted)");
+
+        // Feeds the given stereo sine peak (0 = silence) through the meter
+        // and returns { momentary LUFS, short-term LUFS, peak dBFS }.
+        auto runMeter = [] (double peak, int numBlocks) -> std::array<double, 3>
+        {
+            LoudnessMeter m;
+            m.prepare (testSampleRate);
+
+            const double w = 2.0 * juce::MathConstants<double>::pi
+                           * 1000.0 / testSampleRate;
+
+            for (int b = 0; b < numBlocks; ++b)
+                for (int i = 0; i < blockSize; ++i)
+                {
+                    const double x = peak > 0.0
+                        ? peak * std::sin (w * (double) (b * blockSize + i))
+                        : 0.0;
+
+                    m.feed (x, x);
+                    m.decayPeak (1.0);   // no decay inside a test run
+                }
+
+            return { m.lufsOf (m.momSum, m.momCount),
+                     m.lufsOf (m.stSum,  m.stCount),
+                     m.peakHold > 1e-9 ? 20.0 * std::log10 (m.peakHold) : -70.0 };
+        };
+
+        const int nBlocks = (int) (0.6 * testSampleRate / blockSize) + 1;
+
+        // ---- Silence reads the floor ----
+        const auto sil = runMeter (0.0, nBlocks);
+        std::printf ("  silence         : M %.1f  S %.1f  PK %.1f\n",
+                     sil[0], sil[1], sil[2]);
+        check (sil[0] <= -69.0 && sil[2] <= -69.0,
+               "meter reads the floor on silence");
+
+        // ---- 0 dBFS 1 kHz sine: sane momentary reading ----
+        const auto full = runMeter (1.0, nBlocks);
+        std::printf ("  0 dBFS 1 kHz    : M %.2f  S %.2f  PK %.2f\n",
+                     full[0], full[1], full[2]);
+        check (full[0] > -4.0 && full[0] < 3.0,
+               "0 dBFS 1 kHz sine reads a sane momentary LUFS");
+
+        // ---- Amplitude halving drops the reading by exactly 6.02 dB ----
+        const auto half = runMeter (0.5, nBlocks);
+        const double drop = full[0] - half[0];
+        std::printf ("  -6 dB amplitude : drop %.3f dB (expect 6.021)\n", drop);
+        check (std::abs (drop - 6.0206) < 0.15,
+               "meter is linear: halving amplitude drops 6.02 dB");
+
+        // ---- Peak hold matches the sine's true peak ----
+        check (std::abs (full[2]) < 0.5,
+               "peak readout matches a 0 dBFS sine");
+    }
+
     void testParameterExport (juce::AudioPluginInstance& inst)
     {
         section ("Parameter export");
@@ -748,7 +921,7 @@ namespace
         const juce::StringArray expected
             { "Threshold", "Ratio", "Attack", "Release", "Detection", "Trigger",
               "Filter On", "SC HPF", "SC LPF", "Mix", "Output",
-              "Front Cut", "Bypass",
+              "Front Cut", "Bypass", "Polarity",
               "Scope Grid", "Scope Amp Scale", "Scope Window", "Scope Zoom",
               "Scope Stack", "Scope Sync", "Matrix FX" };
 
@@ -791,6 +964,8 @@ int main (int argc, char* argv[])
     testSidechainFilter (*plugin);
     testEngineIdentity (*plugin);
     testTailCut (*plugin);
+    testNullAndPolarity (*plugin);
+    testLoudnessMeter ();
 
     std::printf ("\n%d / %d checks passed\n", checks - failures, checks);
     return failures == 0 ? 0 : 1;
