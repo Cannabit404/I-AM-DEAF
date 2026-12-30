@@ -1,0 +1,45 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  JUCE_TAG: 9.0.7
+
+jobs:
+  windows:
+    name: Windows (MSVC, Release)
+    runs-on: windows-latest
+    timeout-minutes: 45
+
+    # Every step is a single command, so the step fails exactly when that
+    # command does (the default shell on Windows runners is PowerShell).
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Cache JUCE
+        id: juce
+        uses: actions/cache@v6
+        with:
+          path: JUCE
+          key: juce-${{ env.JUCE_TAG }}
+
+      - name: Clone JUCE
+        if: steps.juce.outputs.cache-hit != 'true'
+        run: git -c advice.detachedHead=false clone --branch ${{ env.JUCE_TAG }} --depth 1 https://github.com/juce-framework/JUCE.git JUCE
+
+      - name: Configure
+        run: cmake -S . -B build
+
+      # Builds the plug-in and the test host.
+      - name: Build
+        run: cmake --build build --config Release
+
+      # CTest hands the built "I Am Deaf.vst3" bundle path to the test host.
+      - name: Test
+        run: ctest --test-dir build -C Release --output-on-failure --timeout 300
